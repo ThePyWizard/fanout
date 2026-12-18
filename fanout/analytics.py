@@ -6,7 +6,7 @@ import sqlite3
 from collections import defaultdict
 
 from . import config
-from .sync import today_local
+from .sync import next_sync_at, synced_today, today_local
 
 SNAP_FIELDS = ["views", "reach", "likes", "comments", "saved", "shares", "total_interactions"]
 
@@ -69,7 +69,10 @@ def apps(conn, demo_mode: bool) -> dict:
     """, (1 if demo_mode else 0,)).fetchall()
     unassigned = conn.execute("SELECT COUNT(*) FROM accounts WHERE active = 1 AND is_demo = ? AND app_id IS NULL",
                               (1 if demo_mode else 0,)).fetchone()[0]
-    return {"apps": [dict(r) for r in rows], "unassigned": unassigned, "demo": demo_mode}
+    chans = conn.execute("SELECT id, username, app_id FROM accounts WHERE active = 1 AND is_demo = ? "
+                         "ORDER BY username COLLATE NOCASE", (1 if demo_mode else 0,)).fetchall()
+    return {"apps": [dict(r) for r in rows], "unassigned": unassigned, "demo": demo_mode,
+            "channel_list": [dict(c) for c in chans]}
 
 
 def _accounts(conn, demo_mode: bool, app=None):
@@ -141,7 +144,8 @@ def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) -> 
         s["reel_views"][i] = r["reel_views"] or 0
         s["reach"][i] = r["reach"] or 0
         s["follows"][i] = (r["follows"] or 0) - (r["unfollows"] or 0) if r["follows"] is not None else (r["follower_count"] or 0)
-        s["link_taps"][i] = (r["profile_links_taps"] or 0) + (r["website_clicks"] or 0)
+        # bio link taps: website_clicks only (profile_links_taps counts call/email/address/text buttons)
+        s["link_taps"][i] = r["website_clicks"] or 0
     for r in conn.execute(f"SELECT * FROM installs_daily WHERE account_id IN ({ph}) AND date BETWEEN ? AND ?",
                           (*ids, dates[0], dates[-1])):
         series[r["account_id"]]["installs"][idx[r["date"]]] = r["installs"] or 0
@@ -200,7 +204,8 @@ def channel(conn: sqlite3.Connection, account_id: str, days: int) -> dict | None
         for k in ["views", "reel_views", "reach", "accounts_engaged", "total_interactions", "profile_views",
                   "follows", "unfollows"]:
             daily[k][i] = r[k] or 0
-        daily["link_taps"][i] = (r["profile_links_taps"] or 0) + (r["website_clicks"] or 0)
+        # bio link taps: website_clicks only (profile_links_taps counts call/email/address/text buttons)
+        daily["link_taps"][i] = r["website_clicks"] or 0
         daily["net_followers"][i] = ((r["follows"] or 0) - (r["unfollows"] or 0)) if r["follows"] is not None \
             else (r["follower_count"] or 0)
     for r in conn.execute("SELECT * FROM installs_daily WHERE account_id = ? AND date BETWEEN ? AND ?",
@@ -241,8 +246,13 @@ def channel(conn: sqlite3.Connection, account_id: str, days: int) -> dict | None
                     "media_count": a["media_count"], "picture": a["profile_picture_url"], "api_host": a["api_host"],
                     "utm_key": a["utm_key"] or a["username"], "last_synced_at": a["last_synced_at"],
                     "last_error": a["last_error"], "is_demo": bool(a["is_demo"]), "app_id": a["app_id"],
+                    "active": bool(a["active"]), "connected": bool(a["access_token"]),
+                    "synced_today": synced_today(a["last_synced_at"]), "next_sync_at": next_sync_at(),
                     "app_name": (conn.execute("SELECT name FROM apps WHERE id = ?", (a["app_id"],)).fetchone() or [None])[0]},
         "dates": dates, "daily": daily, "reels": reels,
+        # bio-link clicks from your own UTM tracking (Metabase clicks column), when imported
+        "has_clicks": conn.execute("SELECT 1 FROM installs_daily WHERE account_id = ? AND clicks IS NOT NULL LIMIT 1",
+                                   (account_id,)).fetchone() is not None,
     }
 
 

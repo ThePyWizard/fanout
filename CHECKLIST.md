@@ -26,7 +26,7 @@ Everything **you** need to do to take Fanout from demo data to your real 30 Inst
   - App name: something like `Fanout Internal`. Avoid "Instagram" or "Meta" in the name, because Meta rejects those.
   - Contact email: a company address that is checked.
   - Use case: **"Manage messaging & content on Instagram"** for Route A. For Route B choose **Other › Business**, then add the Instagram product.
-  - Business portfolio: choose yours.
+  - Business portfolio: choose one that holds **no ad accounts, pixels or payment methods**, such as an empty portfolio made just for Fanout. Don't pick the portfolio your ads run from: the app's owner is the portfolio Meta looks at if the app is ever flagged. It can be unverified; verification is only needed for Advanced Access. Unified Login (below) requires a portfolio.
 - [ ] **2.3 Fill in App settings › Basic** (Meta checks these):
   - [ ] Privacy Policy URL: `https://<your Fanout host>/privacy`. Finish Part 4 first, or come back to this.
   - [ ] User data deletion: choose **"Data deletion instructions URL"** and enter `https://<your Fanout host>/data-deletion`.
@@ -34,7 +34,19 @@ Everything **you** need to do to take Fanout from demo data to your real 30 Inst
   - [ ] Category: Business and pages.
 - [ ] **2.4 Leave the app on Standard Access, with no App Review and no Business Verification.** Meta only requires those for apps that serve accounts you *don't* own. Don't request "Advanced Access".
 
-### Route A: Instagram Login
+### Route A (apps created since late 2026): Unified Login
+Meta no longer offers "API setup with Instagram login" to new apps. Use this instead.
+- [ ] **2.5U** Instagram › **API setup with Unified login** › **Create new configuration**:
+  - Access token: system-user access token. Expiration: **Never** (Fanout doesn't refresh this token type yet).
+  - Business assets: **Instagram account only**. Leave "Ad account" unticked.
+  - Permissions: keep `instagram_basic`, add `instagram_manage_insights`, and **remove** `ads_management`, `ads_read`, `instagram_manage_comments` and `instagram_content_publish`. (`instagram_manage_messages` may be locked on; Fanout never uses it.)
+- [ ] **2.6U** Register the redirect URL `https://<your Fanout host>/auth/instagram/callback`. Settings › Connect shows the exact URL Fanout expects.
+- [ ] **2.7U** In `.env` set `IG_APP_ID` and `IG_APP_SECRET` to the **App ID and App secret from App settings › Basic**, and `META_LOGIN_CONFIG_ID` to the configuration's ID (it's the `config_id` in the login URL Meta shows).
+- [ ] **2.8U** Leave **Require app secret** on (App settings › Advanced). Fanout signs every call with `appsecret_proof`.
+- [ ] **2.9U** Add each account as an Instagram Tester and accept the invites, as in 2.7A and 2.8A below.
+- [ ] **2.10U** In Fanout › Settings › **Connect**, log in, pick the portfolio that owns the account, and tick it. Accounts stay in their own portfolio; nothing is moved or partner-shared.
+
+### Route A (older apps): Instagram Login
 - [ ] **2.5A** Go to Instagram › **API setup with Instagram login**. Copy the **Instagram app ID** and **Instagram app secret**. Keep the secret private and never paste it into chat or tickets.
 - [ ] **2.6A** Under "Set up Instagram business login" › Business login settings, add the **OAuth redirect URI** `https://<your Fanout host>/auth/instagram/callback`. It must match `IG_REDIRECT_URI` in `.env` exactly, including https and with no trailing slash.
 - [ ] **2.7A** Add each account as a tester: App roles › Roles › **Instagram Testers** › Add, then type the username. Repeat for all accounts.
@@ -76,23 +88,24 @@ Fanout is one small Python program with a SQLite file. It needs Python 3.10+ and
 - [ ] **5.1 Run the first sync:** `python3 -m fanout sync`. It backfills about 88 days of daily account data, which takes roughly 2–4 minutes per account. Every account should print `N days, N reels, N snapshots`. Any `ERROR` line names the account and Meta's message. See *Troubleshooting* in `docs/HOW-IT-WORKS.md`.
 - [ ] **5.2 Spot-check one account against the Instagram app:** Professional dashboard › Insights › Views for the last 7 days. The numbers should be close. Meta's own figures for the last 2 days can still move.
 
-- [ ] **5.3 Group channels by app:** in Settings › **Apps**, add one app per mobile app you promote (for example "Roadtrip Planner"). Then, in the **Accounts** table, pick each channel's app from its **App** dropdown. The **App** switcher in the top bar then shows one app's channels at a time. **All apps** compares the apps side by side. A channel can belong to one app. Deleting an app keeps its channels and data, and leaves them with no app.
+- [ ] **5.3 Group channels by app:** in Settings › **Apps**, add one app per mobile app you promote (for example "Roadtrip Planner"). Then, in the **Accounts** table, pick each channel's app from its **App** dropdown. The **App** filter above each page then shows one app's channels at a time, and the **Channel** filter next to it opens any one of them. **All apps** compares the apps side by side. A channel can belong to one app. Deleting an app keeps its channels and data, and leaves them with no app.
 
 ## Part 6. Connect Metabase (installs)
 
 - [ ] **6.1 Build one saved question** in Metabase that returns **one row per day per channel**:
 
-  | date | utm_source | installs |
-  |---|---|---|
-  | 2026-12-01 | roadtrip.diaries | 42 |
+  | date | utm_campaign | installs | clicks |
+  |---|---|---|---|
+  | 2026-12-01 | roadtrip.diaries | 42 | 310 |
 
-  - Group by day and by whatever field holds the channel (utm_source, utm_campaign or similar).
+  - Tag every bio link the same way, with the channel in **`utm_campaign`**: `https://yourapp.com/?utm_source=instagram&utm_medium=social&utm_content=link_in_bio&utm_campaign=<username>`. Check for typos such as a trailing `/` after the username, or that channel's installs won't match.
+  - Group by day and by the field holding the channel (`utm_campaign` if you tag links as above).
   - Filter it to the last 120 days or so. A relative date filter keeps it fresh.
-  - Optional extra columns: `clicks` and `revenue`.
+  - Add a **`clicks`** column (bio-link visits) if you can. Meta's own bio-link tap count is often near zero, so Fanout shows your clicks instead when they're there. `revenue` is optional too.
   - Note its ID: the number in the URL `/question/123-...`.
 - [ ] **6.2 Check the day definition matches.** Is "date" the install day in UTC, IST or PT? Fanout's Instagram days are Pacific time. If yours are a different timezone, note it. Daily comparisons may be shifted by a few hours, while weekly and monthly totals are unaffected.
 - [ ] **6.3 Create an API key:** Metabase › Admin › Settings › Authentication › **API keys** › Create. Assign it to a group that can **only view the collection holding this question**.
-- [ ] **6.4 Add to `.env`:** `METABASE_URL`, `METABASE_API_KEY`, `METABASE_CARD_ID`, and the three column names if yours differ from `date`, `utm_source`, `installs`.
+- [ ] **6.4 Add to `.env`:** `METABASE_URL`, `METABASE_API_KEY`, `METABASE_CARD_ID`, and the column names if yours differ from `date`, `utm_campaign`, `installs` (`METABASE_KEY_COL`), plus `METABASE_CLICKS_COL` for the clicks column.
 - [ ] **6.5 Restart Fanout and import:** Settings › **Import installs from Metabase**, or `python3 -m fanout import-metabase`.
 - [ ] **6.6 Map the channels.** Fanout matches each UTM value to a channel by the channel's **UTM key**, which defaults to its username and ignores capitals and `@`. Look at Settings › *UTM values with no channel*:
   - [ ] Assign each listed value to its channel, or type the right value into that channel's UTM key box.

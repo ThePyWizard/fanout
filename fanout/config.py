@@ -24,7 +24,8 @@ _load_dotenv()
 
 
 def get(key: str, default: str = "") -> str:
-    return os.environ.get(key, default).strip()
+    """A setting, or `default` when it's missing or left empty (as in a copied .env.example)."""
+    return os.environ.get(key, "").strip() or default
 
 
 # Storage / server
@@ -36,10 +37,18 @@ DASHBOARD_PASSWORD = get("FANOUT_DASHBOARD_PASSWORD")  # HTTP basic auth when se
 
 # Meta / Instagram
 GRAPH_VERSION = get("META_GRAPH_VERSION", "v27.0")
-IG_APP_ID = get("IG_APP_ID")          # Instagram app ID (Instagram > API setup with Instagram login)
-IG_APP_SECRET = get("IG_APP_SECRET")  # Instagram app secret
+# App ID and secret. With Unified Login (every app created since late 2026) these are the Meta app's
+# ID and secret from App settings > Basic. With the older Instagram Login they are the Instagram app's.
+IG_APP_ID = get("META_APP_ID") or get("IG_APP_ID")
+IG_APP_SECRET = get("META_APP_SECRET") or get("IG_APP_SECRET")
 IG_REDIRECT_URI = get("IG_REDIRECT_URI", f"{PUBLIC_URL}/auth/instagram/callback")
 IG_SCOPES = "instagram_business_basic,instagram_business_manage_insights"
+# Unified Login: the ID of the Facebook Login for Business configuration (Instagram > API setup with
+# Unified login). When set, "Connect" uses Unified Login; when empty, the older Instagram Login.
+META_LOGIN_CONFIG_ID = get("META_LOGIN_CONFIG_ID")
+LOGIN_MODE = "unified" if META_LOGIN_CONFIG_ID else "instagram"
+# Sign graph.facebook.com calls with appsecret_proof (needed when "Require app secret" is on, Meta's default).
+APPSECRET_PROOF = get("FANOUT_APPSECRET_PROOF", "1") not in ("0", "false", "no")
 
 # Reporting day boundaries for Instagram account insights. Meta reports "day"
 # periods on Pacific time, so keep this unless you have a reason not to.
@@ -56,7 +65,7 @@ METABASE_URL = get("METABASE_URL").rstrip("/")
 METABASE_API_KEY = get("METABASE_API_KEY")
 METABASE_CARD_ID = get("METABASE_CARD_ID")
 METABASE_DATE_COL = get("METABASE_DATE_COL", "date")
-METABASE_KEY_COL = get("METABASE_KEY_COL", "utm_source")
+METABASE_KEY_COL = get("METABASE_KEY_COL", "utm_campaign")
 METABASE_INSTALLS_COL = get("METABASE_INSTALLS_COL", "installs")
 METABASE_CLICKS_COL = get("METABASE_CLICKS_COL")      # optional
 METABASE_REVENUE_COL = get("METABASE_REVENUE_COL")    # optional

@@ -185,6 +185,27 @@
     return `<svg width="${w}" height="${h}" aria-hidden="true"><polyline points="${pts.join(" ")}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   }
 
+  /* Card sparkline: stretches to its container, soft area fill, dot on the latest value.
+     Nulls (no data) are drawn at the baseline so the shape stays honest. */
+  let sparkId = 0;
+  function areaSpark(values, color, h = 44) {
+    const n = values.length;
+    if (n < 2) return "";
+    const W = 300, pad = 3;
+    const nums = values.map(v => (v == null || !isFinite(v) ? 0 : v));
+    const max = Math.max(...nums), min = Math.min(0, ...nums);
+    const span = max - min || 1;
+    const x = i => (i / (n - 1)) * (W - pad * 2) + pad;
+    const y = v => h - pad - ((v - min) / span) * (h - pad * 2);
+    const pts = nums.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`);
+    const id = `spk${++sparkId}`;
+    return `<svg class="spark" viewBox="0 0 ${W} ${h}" preserveAspectRatio="none" aria-hidden="true">
+      <defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".22"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+      <path d="M${pts[0]} L${pts.join(" L")} L${x(n - 1).toFixed(1)},${h} L${x(0).toFixed(1)},${h} Z" fill="url(#${id})"/>
+      <polyline points="${pts.join(" ")}" fill="none" stroke="${color}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+    </svg><span class="spark-dot" style="--y:${(y(nums[n - 1]) / h * 100).toFixed(1)}%;background:${color}"></span>`;
+  }
+
   /* 8-step sequential ramp (one hue). t in [0,1]; t<0 = no data. */
   function seqColor(t) {
     if (t == null || t < 0) return "var(--seq-0)";
@@ -192,5 +213,5 @@
     return t === 0 ? "var(--seq-0)" : `var(--seq-${k})`;
   }
 
-  window.Charts = { timeseries, sparkline, seqColor, fmt, showTip, hideTip };
+  window.Charts = { timeseries, sparkline, areaSpark, seqColor, fmt, showTip, hideTip };
 })();

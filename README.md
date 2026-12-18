@@ -1,6 +1,6 @@
 # Fanout · Social views & installs tracker
 
-A dashboard that shows daily performance for all of your Instagram channels, built only on Meta's official Instagram Graph API. It covers daily views, reel views, reach, link-in-bio taps and followers for each channel, plus every reel's daily view curve, and joins them with installs attributed by UTM from Metabase.
+A dashboard that shows daily performance for all of your Instagram channels, built only on Meta's official Instagram Graph API. It covers daily views, reel views, reach, bio link clicks and followers for each channel, plus every reel's daily view curve, and joins them with installs attributed by UTM from Metabase.
 
 - **[CHECKLIST.md](CHECKLIST.md)**: everything you need to do to go from demo data to your real accounts.
 - **[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)**: the full working model: where every number comes from and how it's calculated.
@@ -50,7 +50,7 @@ Organic reels have no CPM from Meta. Enter what each channel costs you in Settin
 
 ## What's in the dashboard
 - **Overview**: totals with change versus the previous period; daily views (reel-posting days marked) next to daily installs; a heatmap of channels × days for spotting which days each channel improved (shaded against the channel's own range, or one shared scale); and a sortable leaderboard (views, Δ, sparkline, reels posted, views per reel, installs, installs per 1K views, CPM, CPI, top reel).
-- **Channel**: daily views and reel views, installs, link-in-bio taps, and every reel with lifetime stats and the views it gained in the selected period. Click a reel to see its daily curve.
+- **Channel**: daily views and reel views, installs, bio link clicks, and every reel with lifetime stats and the views it gained in the selected period. Click a reel to see its daily curve.
 - **Reels**: every reel across all channels, sortable by lifetime views, day-1 views, watch time, shares, saves and engagement.
 - **Settings**: connections, token expiry, UTM mapping, sync and import buttons, spend, a run log, and per-account data deletion.
 

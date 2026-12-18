@@ -1,7 +1,9 @@
 """Fanout command line.
 
   python3 -m fanout serve                 start the dashboard
-  python3 -m fanout sync [--full] [--only @user]   pull insights from Meta
+  python3 -m fanout sync [--full] [--only @user] [--force]
+                                          pull insights from Meta; each channel syncs once per day
+                                          unless --force (e.g. after a fix that needs a re-read)
   python3 -m fanout add-system-user TOKEN  register every IG account behind a Facebook Login / system-user token
   python3 -m fanout import-metabase       pull installs from the Metabase saved question
   python3 -m fanout import-installs FILE.csv
@@ -27,7 +29,7 @@ def main(argv: list[str]) -> int:
     elif cmd == "sync":
         from . import sync
         only = args[args.index("--only") + 1] if "--only" in args else None
-        print(sync.run(full="--full" in args, only=only))
+        print(sync.run(full="--full" in args, only=only, force="--force" in args))
     elif cmd == "add-system-user":
         from . import meta_api
         token = args[0]

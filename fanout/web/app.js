@@ -1,6 +1,6 @@
 /* Fanout dashboard */
 (function () {
-  const { timeseries, sparkline, seqColor, fmt, showTip, hideTip } = window.Charts;
+  const { timeseries, sparkline, areaSpark, seqColor, fmt, showTip, hideTip } = window.Charts;
   const $app = document.getElementById("app");
   const state = {
     days: +(localStorage.getItem("fanout.days") || 30),
@@ -11,7 +11,8 @@
     reelSort: { key: "views", asc: false },
     reelChannel: "",
     app: localStorage.getItem("fanout.app") || "all",
-    apps: { apps: [], unassigned: 0 },
+    apps: { apps: [], unassigned: 0, channels: [] },
+    channel: "",
   };
   const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
   const C = () => ({ views: css("--series-1"), installs: css("--series-2"), reel: css("--series-3"), muted: css("--text-secondary") });
@@ -31,14 +32,58 @@
 
   function delta(cur, prev, invert) {
     const c = change(cur, prev);
-    if (c == null) return `<span class="delta flat">no prior data</span>`;
+    if (c == null) return `<span class="delta flat" title="No data for the prior period">–</span>`;
     const good = invert ? c < 0 : c > 0;
     const cls = Math.abs(c) < 0.005 ? "flat" : good ? "up" : "down";
     const arrow = c > 0 ? "▲" : c < 0 ? "▼" : "•";
-    return `<span class="delta ${cls}">${arrow} ${fmt.pct(c)}</span>`;
+    return `<span class="delta ${cls}" title="vs the previous ${state.days} days">${arrow} ${fmt.pct(c)}</span>`;
   }
-  function kpi(label, value, deltaHtml, hint, hero) {
-    return `<div class="card kpi${hero ? " hero" : ""}"><div class="label">${label}</div><div class="value">${value}</div>${deltaHtml ? `<div>${deltaHtml} <span class="sub">vs prior</span></div>` : ""}${hint ? `<div class="hint">${hint}</div>` : ""}</div>`;
+  // A KPI card: label, value, change vs the prior period, and a sparkline of the period's days.
+  function kpi(label, value, deltaHtml, hint, hero, spark) {
+    const line = spark && spark.values && spark.values.some(v => v) ? `<div class="spark-wrap">${areaSpark(spark.values, spark.color || C().views)}</div>` : `<div class="spark-wrap spark-none" aria-hidden="true"></div>`;
+    return `<div class="card kpi${hero ? " hero" : ""}">
+      <div class="label">${label}${hint ? ` <span class="info" tabindex="0" role="note" aria-label="${esc(hint.replace(/<[^>]+>/g, ""))}" data-hint="${esc(hint.replace(/<[^>]+>/g, ""))}">i</span>` : ""}</div>
+      <div class="value-row"><div class="value">${value}</div>${deltaHtml ? `<div class="delta-wrap">${deltaHtml}</div>` : ""}</div>
+      ${line}</div>`;
+  }
+  // Per-channel manual sync: once per report day, enforced by the server too.
+  const localTime = iso => new Date(iso).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
+  function syncButton(acc, nextAt) {
+    if (acc.is_demo || acc.connected === false) return "";
+    if (!acc.active) return `<button type="button" class="btn sync-btn" disabled title="Paused channels don't sync">Sync now</button>`;
+    if (acc.synced_today) {
+      const when = localTime(acc.next_sync_at || nextAt);
+      return `<button type="button" class="btn sync-btn done" disabled title="Channels sync once a day. Next sync possible ${esc(when)}." aria-label="Synced today. Next sync possible ${esc(when)}"><span class="tick" aria-hidden="true">✓</span>Synced today</button>`;
+    }
+    return `<button type="button" class="btn sync-btn" data-sync-acc="${esc(acc.id)}" data-name="${esc(acc.username)}">Sync now</button>`;
+  }
+  function bindSyncButtons(root) {
+    root.querySelectorAll("[data-sync-acc]").forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      b.textContent = "Syncing…";
+      try {
+        await post(`/api/accounts/${encodeURIComponent(b.dataset.syncAcc)}/sync`);
+        for (;;) {
+          await new Promise(r => setTimeout(r, 1500));
+          const j = await api("/api/job");
+          if (!j.running) {
+            if (j.result && j.result.error) throw new Error(j.result.error);
+            break;
+          }
+        }
+        await route();
+        alertBox(`Synced @${b.dataset.name}.`);
+      } catch (e) {
+        b.disabled = false;
+        b.textContent = "Sync now";
+        alertBox(e.message);
+      }
+    });
+  }
+  // Page header (title row above the filter bar).
+  function setPage(title, meta) {
+    document.getElementById("pageTitle").innerHTML = title;
+    document.getElementById("pageMeta").innerHTML = meta || "";
   }
   function kpiGroup(name, tiles) {
     return `<section class="kpi-group" aria-label="${name}"><h2 class="group-label">${name}</h2><div class="kpi-pair">${tiles}</div></section>`;
@@ -98,20 +143,44 @@
   };
   const appQuery = () => `app=${encodeURIComponent(state.app)}`;
   function setApps(info) {
-    state.apps = { apps: info.apps || [], unassigned: info.unassigned || 0 };
+    state.apps = { apps: info.apps || [], unassigned: info.unassigned || 0, channels: info.channel_list || state.apps.channels || [] };
     const valid = state.app === "all" || (state.app === "none" && state.apps.unassigned) || state.apps.apps.some(a => String(a.id) === String(state.app));
     if (!valid) { state.app = "all"; localStorage.setItem("fanout.app", "all"); }
     const sel = document.getElementById("appSelect");
     const pick = document.getElementById("appPick");
     pick.hidden = !state.apps.apps.length;
-    sel.innerHTML = `<option value="all">All apps</option>${state.apps.apps.map(a => `<option value="${a.id}">${esc(a.name)} (${a.channels})</option>`).join("")}${state.apps.unassigned && state.apps.apps.length ? `<option value="none">No app (${state.apps.unassigned})</option>` : ""}`;
+    sel.innerHTML = `<option value="all">All apps</option>${state.apps.apps.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join("")}${state.apps.unassigned && state.apps.apps.length ? `<option value="none">No app</option>` : ""}`;
     sel.value = String(state.app);
+    renderChannelPicker();
     return valid;
+  }
+  // Channel picker: the channels of the selected app (grouped by app when showing all apps).
+  function renderChannelPicker() {
+    const sel = document.getElementById("chanSelect");
+    const pick = document.getElementById("chanPick");
+    const chans = state.apps.channels || [];
+    pick.hidden = !chans.length;
+    const opt = c => `<option value="${esc(c.id)}">@${esc(c.username)}</option>`;
+    const inApp = c => state.app === "all" || (state.app === "none" ? c.app_id == null : String(c.app_id) === String(state.app));
+    let html = `<option value="">All channels</option>`;
+    if (state.app === "all" && state.apps.apps.length) {
+      for (const a of state.apps.apps) {
+        const list = chans.filter(c => String(c.app_id) === String(a.id));
+        if (list.length) html += `<optgroup label="${esc(a.name)}">${list.map(opt).join("")}</optgroup>`;
+      }
+      const none = chans.filter(c => c.app_id == null);
+      if (none.length) html += `<optgroup label="No app">${none.map(opt).join("")}</optgroup>`;
+    } else {
+      html += chans.filter(inApp).map(opt).join("");
+    }
+    sel.innerHTML = html;
+    sel.value = state.channel && [...sel.options].some(o => o.value === state.channel) ? state.channel : "";
   }
   function chooseApp(v) {
     state.app = String(v);
     localStorage.setItem("fanout.app", state.app);
     document.getElementById("appSelect").value = state.app;
+    renderChannelPicker();
   }
   // Open an app from anywhere: channel pages and settings go back to the overview.
   function openApp(v) {
@@ -138,6 +207,7 @@
     setBanner(d.demo);
     const byApp = state.app === "all" && state.apps.apps.length > 0;
     if (!d.channels.length) {
+      setPage(state.app === "all" ? "Overview" : esc(appName(state.app)), "");
       $app.innerHTML = state.app !== "all"
         ? `<div class="card empty"><h2>No channels in ${esc(appName(state.app))} yet</h2><p>Assign channels to this app in <a href="#/settings">Settings</a>, or <button type="button" class="linklike" data-app="all">show all apps</button>.</p></div>`
         : `<div class="card empty"><h2>No channels yet</h2><p>Connect your Instagram accounts in <a href="#/settings">Settings</a>, or load demo data there to explore.</p></div>`;
@@ -152,31 +222,36 @@
     const P = k => sum(d.channels.map(c => c.prev_totals[k]));
     const cpm = costRatio(S("cost"), S("views") / 1000), cpmPrev = costRatio(P("cost"), P("views") / 1000);
     const cpi = costRatio(S("cost"), S("installs")), cpiPrev = costRatio(P("cost"), P("installs"));
-    const ipk = ratio(S("installs"), S("views") / 1000), ipkPrev = ratio(P("installs"), P("views") / 1000);
+    const ipk = d.has_installs ? ratio(S("installs"), S("views") / 1000) : null, ipkPrev = d.has_installs ? ratio(P("installs"), P("views") / 1000) : null;
     const synced = d.channels.map(c => c.last_synced_at).filter(Boolean).sort().pop();
     const errors = d.channels.filter(c => c.last_error).length;
     const heroIpk = d.has_installs && ipk != null;
     const settleDates = d.dates.slice(settleFrom);
+    const daily = f => d.dates.map((_, i) => f(i));
+    const SP = {
+      ipk: daily(i => (T.views[i] ? T.installs[i] / T.views[i] * 1000 : null)),
+      cpm: daily(i => (T.cost[i] && T.views[i] ? T.cost[i] / T.views[i] * 1000 : null)),
+      cpi: daily(i => (T.cost[i] && T.installs[i] ? T.cost[i] / T.installs[i] : null)),
+    };
     const syncedAbs = synced ? new Date(synced).toLocaleString(undefined, { timeZone: tz, dateStyle: "medium", timeStyle: "short" }) + ` (${tzLabel(tz)})` : "";
 
+    setPage(state.app === "all" ? (byApp ? "All apps" : "All channels") : esc(appName(state.app)),
+      synced ? `<span class="updated" title="Last sync ${esc(syncedAbs)}"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.6V8l2.2 1.4"/></svg>Synced ${ago(synced)}</span>` : "Never synced");
     $app.innerHTML = `
-      <div class="page-head">
-        <h1>${state.app === "all" ? (byApp ? "All apps" : "All channels") : esc(appName(state.app))}</h1>
-        <p class="sub status">Data through <b>${fmt.dow(d.dates[n - 1])}</b> (${tzLabel(tz)})${settleDates.length ? ` · <span class="settling-note"><span class="hatch-swatch" aria-hidden="true"></span>${settleDates.map(fmt.date).join(" and ")} may still change</span>` : ""} · ${d.channels.length} channels${byApp ? ` across ${state.apps.apps.length} apps` : ""} · ${synced ? `<span title="Last sync ${esc(syncedAbs)}">synced ${ago(synced)}</span>` : "never synced"}${errors ? ` · <a class="err" href="#/settings">⚠ ${errors} channel${errors > 1 ? "s" : ""} failing</a>` : ""}</p>
-      </div>
+      <p class="sub status">Data through <b>${fmt.dow(d.dates[n - 1])}</b> (${tzLabel(tz)})${settleDates.length ? ` · <span class="settling-note"><span class="hatch-swatch" aria-hidden="true"></span>${settleDates.map(fmt.date).join(" and ")} may still change</span>` : ""} · ${d.channels.length} channel${d.channels.length === 1 ? "" : "s"}${byApp ? ` across ${state.apps.apps.length} apps` : ""}${errors ? ` · <a class="err" href="#/settings">⚠ ${errors} channel${errors > 1 ? "s" : ""} failing</a>` : ""}</p>
       <div class="kpi-groups">
         ${kpiGroup("Conversion",
-          kpi("Installs / 1K views", ipk == null ? "—" : ipk.toFixed(2), ipk == null ? "" : delta(ipk, ipkPrev), ipk == null ? "needs installs and views" : "", heroIpk) +
-          kpi("Installs", d.has_installs ? fmt.num(S("installs")) : "—", d.has_installs ? delta(S("installs"), P("installs")) : "", d.has_installs ? "" : "import from Metabase in Settings"))}
+          kpi("Installs / 1K views", ipk == null ? "—" : ipk.toFixed(2), ipk == null ? "" : delta(ipk, ipkPrev), ipk == null ? "Needs installs and views" : "Installs ÷ views × 1,000: how well views turn into installs", heroIpk, { values: SP.ipk, color: C().installs }) +
+          kpi("Installs", d.has_installs ? fmt.num(S("installs")) : "—", d.has_installs ? delta(S("installs"), P("installs")) : "", d.has_installs ? "From link-in-bio UTM attribution" : "Import installs from Metabase in Settings", false, { values: T.installs, color: C().installs }))}
         ${kpiGroup("Reach",
-          kpi("Views", fmt.num(S("views")), delta(S("views"), P("views")), "", !heroIpk) +
-          kpi("Reel views", fmt.num(S("reel_views")), delta(S("reel_views"), P("reel_views")), S("views") ? `${Math.round(S("reel_views") / S("views") * 100)}% of all views` : ""))}
+          kpi("Views", fmt.num(S("views")), delta(S("views"), P("views")), "Every view of reels, posts and stories", !heroIpk, { values: T.views, color: C().views }) +
+          kpi("Reel views", fmt.num(S("reel_views")), delta(S("reel_views"), P("reel_views")), S("views") ? `${Math.round(S("reel_views") / S("views") * 100)}% of all views` : "", false, { values: T.reel_views, color: C().reel }))}
         ${kpiGroup("Cost",
-          kpi("CPM", fmt.money(cpm), cpm == null ? "" : delta(cpm, cpmPrev, true), d.has_costs ? "your spend ÷ views × 1000" : "add spend in Settings") +
-          kpi("CPI", fmt.money(cpi), cpi == null ? "" : delta(cpi, cpiPrev, true), d.has_costs ? "your spend ÷ installs" : "add spend in Settings"))}
+          kpi("CPM", fmt.money(cpm), cpm == null ? "" : delta(cpm, cpmPrev, true), d.has_costs ? "Your spend ÷ views × 1,000" : "Add spend in Settings", false, { values: SP.cpm, color: C().muted }) +
+          kpi("CPI", fmt.money(cpi), cpi == null ? "" : delta(cpi, cpiPrev, true), d.has_costs ? "Your spend ÷ installs" : "Add spend in Settings", false, { values: SP.cpi, color: C().muted }))}
         ${kpiGroup("Output",
-          kpi("Reels posted", fmt.full(S("posts")), delta(S("posts"), P("posts"))) +
-          kpi("Net followers", fmt.num(S("follows")), delta(S("follows"), P("follows"))))}
+          kpi("Reels posted", fmt.full(S("posts")), delta(S("posts"), P("posts")), "", false, { values: T.posts, color: C().views }) +
+          kpi("Net followers", fmt.num(S("follows")), delta(S("follows"), P("follows")), "New follows minus unfollows", false, { values: T.follows, color: C().reel }))}
       </div>
       <div class="grid two">
         <div class="card"><div class="card-head"><h2>Daily views, ${state.app === "all" ? "all channels" : "this app's channels"}</h2>
@@ -495,26 +570,37 @@
     const a = d.account, D = d.daily;
     setBanner(a.is_demo);
     const views = sum(D.views), installs = sum(D.installs), cost = sum(D.cost);
+    const ipkD = d.dates.map((_, i) => (D.views[i] ? D.installs[i] / D.views[i] * 1000 : null));
+    const cpmD = d.dates.map((_, i) => (D.cost[i] && D.views[i] ? D.cost[i] / D.views[i] * 1000 : null));
+    const cpiD = d.dates.map((_, i) => (D.cost[i] && D.installs[i] ? D.cost[i] / D.installs[i] : null));
+    setPage(`<span class="title-avatar">${avatar(a)}</span>@${esc(a.username)}`,
+      `<span class="meta-row">${a.last_synced_at ? `<span class="updated"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="M8 4.6V8l2.2 1.4"/></svg>Synced ${ago(a.last_synced_at)}</span>` : "Never synced"}${syncButton(a)}</span>`);
+    bindSyncButtons(document.getElementById("pageMeta"));
     $app.innerHTML = `
-      <a class="back" href="#/overview">← All channels</a>
-      <div class="profile-head" style="margin:10px 0 0">${avatar(a)}
-        <div><h1>@${esc(a.username)}</h1><div class="sub">${a.app_id ? `<button type="button" class="linklike" data-app="${a.app_id}">${esc(a.app_name || "App")}</button> · ` : ""}${esc(a.name || "")} · ${fmt.num(a.followers)} followers · UTM key <code>${esc(a.utm_key)}</code> · ${a.api_host === "facebook" ? "Facebook Login" : "Instagram Login"}${a.last_error ? ` · <span class="err">⚠ ${esc(a.last_error)}</span>` : ""}</div></div>
-      </div>
-      <div class="grid kpis">
-        ${kpi("Views", fmt.num(views), "", "", true)}
-        ${kpi("Reel views", fmt.num(sum(D.reel_views)))}
-        ${kpi("Reach (sum of daily)", fmt.num(sum(D.reach)), "", "daily reach counts a person once per day")}
-        ${kpi("Installs", fmt.num(installs))}
-        ${kpi("Installs / 1K views", views ? (installs / views * 1000).toFixed(2) : "—")}
-        ${kpi("Link-in-bio taps", fmt.num(sum(D.link_taps)), "", "Meta's profile_links_taps + website_clicks")}
-        ${kpi("CPM", fmt.money(costRatio(cost, views / 1000)), "", cost ? "" : "no spend entered")}
-        ${kpi("CPI", fmt.money(costRatio(cost, installs)), "", cost ? "" : "no spend entered")}
+      <p class="sub status">${a.app_id ? `<button type="button" class="linklike" data-app="${a.app_id}">${esc(a.app_name || "App")}</button> · ` : ""}${a.name ? esc(a.name) + " · " : ""}${fmt.num(a.followers)} followers · UTM key <code>${esc(a.utm_key)}</code> · ${a.api_host === "facebook" ? "Unified / Facebook Login" : "Instagram Login"}${a.last_error ? ` · <span class="err">⚠ ${esc(a.last_error)}</span>` : ""}</p>
+      <div class="kpi-groups">
+        ${kpiGroup("Conversion",
+          kpi("Installs / 1K views", views && installs ? (installs / views * 1000).toFixed(2) : "—", "", installs ? "Installs ÷ views × 1,000" : "Needs installs: import them in Settings", !!installs, { values: installs ? ipkD : [], color: C().installs }) +
+          kpi("Installs", fmt.num(installs), "", "From link-in-bio UTM attribution", false, { values: D.installs, color: C().installs }))}
+        ${kpiGroup("Reach",
+          kpi("Views", fmt.num(views), "", "Every view of reels, posts and stories", !installs, { values: D.views, color: C().views }) +
+          kpi("Reel views", fmt.num(sum(D.reel_views)), "", views ? `${Math.round(sum(D.reel_views) / views * 100)}% of all views` : "", false, { values: D.reel_views, color: C().reel }))}
+        ${kpiGroup("Cost",
+          kpi("CPM", fmt.money(costRatio(cost, views / 1000)), "", cost ? "Your spend ÷ views × 1,000" : "No spend entered", false, { values: cpmD, color: C().muted }) +
+          kpi("CPI", fmt.money(costRatio(cost, installs)), "", cost ? "Your spend ÷ installs" : "No spend entered", false, { values: cpiD, color: C().muted }))}
+        ${kpiGroup("Audience",
+          kpi("Reach (sum of daily)", fmt.num(sum(D.reach)), "", "Daily reach counts a person once per day", false, { values: D.reach, color: C().views }) +
+          (d.has_clicks
+            ? kpi("Bio link clicks", fmt.num(sum(D.clicks)), "", "Visits from this channel's bio link, counted by your own UTM tracking (Metabase)", false, { values: D.clicks, color: C().reel })
+            : kpi("Bio link taps (Meta)", fmt.num(sum(D.link_taps)), "", "Meta's website_clicks. Meta may under-count taps on Instagram's Links section; import UTM clicks from Metabase for your own count", false, { values: D.link_taps, color: C().reel })))}
       </div>
       <div class="stack">
         <div class="card"><div class="card-head"><h2>Daily views</h2><div class="legend"><span><i style="background:${C().views}"></i>All views</span><span><i class="line" style="background:${C().reel}"></i>Reel views</span><span><i style="background:${C().muted};border-radius:50%"></i>Reels posted</span></div></div><div id="cV"></div></div>
         <div class="grid two">
           <div class="card"><div class="card-head"><h2>Daily installs</h2><span class="sub">link-in-bio UTM</span></div><div id="cI"></div></div>
-          <div class="card"><div class="card-head"><h2>Link-in-bio taps</h2><span class="sub">from Meta, before your UTM tracking</span></div><div id="cT"></div></div>
+          <div class="card"><div class="card-head"><h2>${d.has_clicks ? "Bio link clicks" : "Bio link taps (Meta)"}</h2>${d.has_clicks
+            ? `<div class="legend"><span><i style="background:${C().reel}"></i>UTM clicks (Metabase)</span><span><i class="line" style="background:${C().muted}"></i>Taps reported by Meta</span></div>`
+            : `<span class="sub">Meta's count, often low · set <code>METABASE_CLICKS_COL</code> for your own</span>`}</div><div id="cT"></div></div>
         </div>
         ${topReelsCard(d.reels.filter(r => r.views_in_range > 0).sort((x, y) => y.views_in_range - x.views_in_range).slice(0, 8)
           .map(r => ({ ...r, account_id: a.id, username: a.username, lifetime_views: r.lifetime.views })),
@@ -526,7 +612,9 @@
       timeseries(document.getElementById("cV"), { dates: d.dates, markers: D.posts, height: 240,
         series: [{ label: "All views", color: C().views, values: D.views, type: "area" }, { label: "Reel views", color: C().reel, values: D.reel_views, type: "line" }] });
       timeseries(document.getElementById("cI"), { dates: d.dates, height: 200, series: [{ label: "Installs", color: C().installs, values: D.installs, type: "bar" }] });
-      timeseries(document.getElementById("cT"), { dates: d.dates, height: 200, series: [{ label: "Link taps", color: C().views, values: D.link_taps, type: "bar" }] });
+      timeseries(document.getElementById("cT"), { dates: d.dates, height: 200, series: d.has_clicks
+        ? [{ label: "UTM clicks", color: C().reel, values: D.clicks, type: "bar" }, { label: "Meta taps", color: C().muted, values: D.link_taps, type: "line" }]
+        : [{ label: "Meta taps", color: C().reel, values: D.link_taps, type: "bar" }] });
     };
     draw();
     onResize(draw);
@@ -538,14 +626,14 @@
     await loadApps();
     const d = await api(`/api/reels?days=${state.days}&${appQuery()}`);
     setBanner(d.reels.length && d.reels[0].account_id.startsWith("demo_"));
-    const chans = [...new Set(d.reels.map(r => r.username))].sort();
+    const list = d.reels.filter(r => !state.channel || r.account_id === state.channel);
+    const who = state.channel ? `@${esc((list[0] || {}).username || (state.apps.channels.find(c => c.id === state.channel) || {}).username || "")}` : state.app === "all" ? "all channels" : `${esc(appName(state.app))}'s channels`;
+    setPage(`Reels${state.app !== "all" ? ` · ${esc(appName(state.app))}` : ""}`, "");
     $app.innerHTML = `
-      <div class="card-head"><div><h1>Reels${state.app !== "all" ? ` · ${esc(appName(state.app))}` : ""}</h1><div class="sub">${d.reels.length} reels posted in the last ${state.days} days, across ${state.app === "all" ? "all channels" : `${esc(appName(state.app))}'s channels`}</div></div>
-        <div class="controls"><select id="rc"><option value="">All channels</option>${chans.map(c => `<option ${c === state.reelChannel ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div></div>
+      <p class="sub status">${list.length} reel${list.length === 1 ? "" : "s"} posted in the last ${state.days} days, across ${who} · pick a channel above to narrow it down</p>
       <div class="card" id="reelDetail" hidden></div>
-      <div class="card" style="margin-top:14px"><div class="table-wrap" id="rt"></div></div>`;
-    const draw = () => renderReelTable(document.getElementById("rt"), d.reels.filter(r => !state.reelChannel || r.username === state.reelChannel), true);
-    document.getElementById("rc").onchange = e => { state.reelChannel = e.target.value; draw(); };
+      <div class="card section"><div class="table-wrap" id="rt"></div></div>`;
+    const draw = () => renderReelTable(document.getElementById("rt"), list, true);
     draw();
   }
 
@@ -620,21 +708,28 @@
   async function renderSettings(params) {
     const d = await api(`/api/settings`);
     setBanner(false);
+    setPage("Settings", "");
     const real = d.accounts.filter(a => !a.is_demo);
     const demo = d.accounts.filter(a => a.is_demo);
     const now = Date.now() / 1000;
     const flash = params.get("ok") ? `<div class="flash ok">✓ ${esc(params.get("ok"))}</div>` : params.get("err") ? `<div class="flash bad">⚠ ${esc(params.get("err"))}</div>` : "";
     $app.innerHTML = `${flash}
-      <h1>Settings</h1>
       <div class="stack" style="margin-top:14px">
       <div class="card howto">
         <div class="card-head"><h2>Connect Instagram accounts</h2><span class="sub">official Instagram Graph API ${esc(d.config.graph_version)}, read-only insights</span></div>
         <div class="grid two">
-          <div><b>Option A: Instagram Login</b> <span class="pill">no Facebook Page needed</span>
+          ${d.config.login_mode === "unified" ? `<div><b>Option A: Unified Login</b> <span class="pill">no Facebook Page needed</span>
+            <ol><li>Add the account as an Instagram Tester on your Meta app and accept the invite in Instagram.</li>
+            <li>Click <b>Connect</b>, log in, pick the business portfolio that owns the account, and tick the account. Fanout asks only for read-only insights.</li>
+            <li>Repeat for each account, or tick several at once if one portfolio owns them. The token doesn't expire unless you set it to.</li></ol>` : `<div><b>Option A: Instagram Login</b> <span class="pill">no Facebook Page needed</span>
             <ol><li>Log in to Instagram in this browser as the account you want to add.</li>
             <li>Click <b>Connect</b>, then approve <code>instagram_business_basic</code> and <code>instagram_business_manage_insights</code>.</li>
-            <li>Log out and repeat for each account. Tokens renew automatically every 60 days.</li></ol>
-            ${d.config.instagram_login ? `<a class="btn primary" href="/connect/instagram">Connect an Instagram account</a>` : `<div class="flash bad">Set <code>IG_APP_ID</code> and <code>IG_APP_SECRET</code> in <code>.env</code> and restart. The redirect URI to register is <code>${esc(d.config.redirect_uri)}</code>.</div>`}
+            <li>Log out and repeat for each account. Tokens renew automatically every 60 days.</li></ol>`}
+            ${d.config.instagram_login ? `<a class="btn primary" href="/connect/instagram">Connect an Instagram account</a>` : `<div class="flash bad">Set <code>IG_APP_ID</code> and <code>IG_APP_SECRET</code> in <code>.env</code> and restart.</div>`}
+            <p class="sub">${d.config.login_mode === "unified"
+              ? "Uses Meta's <b>Unified Login</b> with your login configuration. In the login window, pick the business portfolio that owns the account, then tick the Instagram account to share."
+              : "Uses the older <b>Instagram Login</b>. Apps created since late 2026 can only use Unified Login: set <code>META_LOGIN_CONFIG_ID</code> in <code>.env</code> and restart."}
+              Redirect URL to register with Meta: <code>${esc(d.config.redirect_uri)}</code>${d.config.redirect_uri.startsWith("https://") ? "" : ` <span class="err">⚠ Meta only accepts https addresses. Put Fanout behind a tunnel or HTTPS proxy and set <code>FANOUT_PUBLIC_URL</code>.</span>`}</p>
           </div>
           <div><b>Option B: Business Manager system user</b> <span class="pill">one token for all accounts</span>
             <ol><li>Link each Instagram account to a Facebook Page in your Business Portfolio.</li>
@@ -660,7 +755,7 @@
 
       <div class="card">
         <div class="card-head"><h2>Accounts (${real.length})</h2>
-          <div class="controls"><button class="btn" id="syncBtn">Sync now</button><button class="btn" id="fullBtn" title="Re-read the full 88-day history">Full re-sync</button>
+          <div class="controls"><button class="btn" id="syncBtn" ${real.some(a => a.active && !a.synced_today) ? "" : `disabled title="Every channel has synced today. Next sync possible ${esc(localTime(d.next_sync_at))}."`}>Sync all channels</button>
           <button class="btn" id="mbBtn" ${d.config.metabase ? "" : "disabled title='Set METABASE_URL, METABASE_API_KEY, METABASE_CARD_ID in .env'"}>Import installs from Metabase</button></div></div>
         ${real.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Account</th><th class="left">App</th><th class="left">UTM key (Metabase value)</th><th>Login</th><th>Token</th><th>Last sync</th><th class="left">Status</th><th></th></tr></thead><tbody>
         ${real.map(a => `<tr><td>@${esc(a.username)}</td>
@@ -670,8 +765,9 @@
           <td>${a.token_expires_at ? (a.token_expires_at < now ? `<span class="err">expired</span>` : Math.round((a.token_expires_at - now) / 86400) + " days") : "no expiry"}</td>
           <td>${a.last_synced_at ? new Date(a.last_synced_at).toLocaleString() : "never"}</td>
           <td class="left">${a.last_error ? `<span class="err">⚠ ${esc(a.last_error.slice(0, 90))}</span>` : a.active ? "✓ active" : "paused"}</td>
-          <td><button class="btn" data-toggle="${esc(a.id)}" data-active="${a.active}">${a.active ? "Pause" : "Resume"}</button> <button class="btn danger" data-forget="${esc(a.id)}" data-name="${esc(a.username)}">Delete data</button></td></tr>`).join("")}
-        </tbody></table></div>` : `<div class="empty">No real accounts connected yet.</div>`}
+          <td class="row-actions">${syncButton({ ...a, connected: true }, d.next_sync_at)} <button class="btn" data-toggle="${esc(a.id)}" data-active="${a.active}">${a.active ? "Pause" : "Resume"}</button> <button class="btn danger" data-forget="${esc(a.id)}" data-name="${esc(a.username)}">Delete data</button></td></tr>`).join("")}
+        </tbody></table></div>
+        <p class="sub" style="margin-top:8px">Each channel syncs once a day (Meta's day, ${esc(d.config.report_tz)}), whether from the daily job or a button here. Next window opens ${esc(localTime(d.next_sync_at))}.</p>` : `<div class="empty">No real accounts connected yet.</div>`}
         <pre class="log" id="jobLog" ${d.job.log.length || d.job.running ? "" : "hidden"}>${esc(d.job.log.join("\n"))}</pre>
       </div>
 
@@ -726,7 +822,7 @@
     if (d.job.running) watchJob();
     const start = async (path, body) => { const r = await post(path, body); if (!r.started) alertBox("A job is already running."); watchJob(); };
     document.getElementById("syncBtn").onclick = () => start("/api/sync");
-    document.getElementById("fullBtn").onclick = () => start("/api/sync", { full: true });
+    bindSyncButtons($app);
     document.getElementById("mbBtn").onclick = () => start("/api/import/metabase");
     const appAdd = async () => {
       const name = document.getElementById("appNew").value.trim();
@@ -791,12 +887,21 @@
     const params = new URLSearchParams(query || "");
     const parts = path.split("/").filter(Boolean);
     const tab = parts[0] === "channel" ? "overview" : parts[0] || "overview";
+    // The channel chip shows the open channel; on the Reels page it filters instead of navigating.
+    if (parts[0] === "channel") {
+      state.channel = decodeURIComponent(parts[1] || "");
+      const ch = (state.apps.channels || []).find(c => c.id === state.channel);
+      const own = ch ? (ch.app_id == null ? "none" : String(ch.app_id)) : null;
+      if (ch && state.app !== "all" && own !== state.app) chooseApp(own);
+    }
+    else if (parts[0] !== "reels") state.channel = "";
+    renderChannelPicker();
     document.querySelectorAll("#tabs a").forEach(a => {
       const on = a.dataset.tab === tab;
       a.classList.toggle("active", on);
       if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
-    document.getElementById("range").style.visibility = tab === "settings" ? "hidden" : "visible";
+    document.getElementById("filterbar").hidden = tab === "settings";
     resizeFn = null;
     hideTip();
     $app.setAttribute("aria-busy", "true");
@@ -827,6 +932,19 @@
       route();
     };
   });
+  // Collapsible sidebar: icon rail when collapsed, remembered per browser.
+  const shell = document.querySelector(".shell"), sideBtn = document.getElementById("sideToggle");
+  function setSide(collapsed, redraw) {
+    shell.classList.toggle("collapsed", collapsed);
+    sideBtn.setAttribute("aria-expanded", String(!collapsed));
+    const label = collapsed ? "Expand sidebar" : "Collapse sidebar";
+    sideBtn.setAttribute("aria-label", label);
+    sideBtn.title = label;
+    localStorage.setItem("fanout.side", collapsed ? "collapsed" : "open");
+    if (redraw) setTimeout(() => resizeFn && resizeFn(), 220);  // charts re-fit the new width
+  }
+  setSide(localStorage.getItem("fanout.side") === "collapsed", false);
+  sideBtn.onclick = () => setSide(!shell.classList.contains("collapsed"), true);
   const savedTheme = localStorage.getItem("fanout.theme");
   if (savedTheme) document.documentElement.dataset.theme = savedTheme;
   document.getElementById("themeToggle").onclick = () => {
@@ -843,7 +961,13 @@
   });
   document.getElementById("appSelect").onchange = e => {
     chooseApp(e.target.value);
+    state.channel = "";
     if (location.hash.startsWith("#/channel")) location.hash = "#/overview"; else route();
+  };
+  document.getElementById("chanSelect").onchange = e => {
+    const id = e.target.value;
+    if (location.hash.startsWith("#/reels")) { state.channel = id; route(); return; }
+    location.hash = id ? `#/channel/${encodeURIComponent(id)}` : "#/overview";
   };
   window.addEventListener("hashchange", route);
   loadApps().then(route);

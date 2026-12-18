@@ -121,3 +121,96 @@ class AppGroupingTest(unittest.TestCase):
         conn.execute("DELETE FROM apps WHERE id = ?", (app_id,))
         conn.commit()
         self.assertEqual(ids("none"), ["g1", "g2", "g3"])
+
+
+class UnifiedLoginTest(unittest.TestCase):
+    def setUp(self):
+        from fanout import config
+        self.config = config
+        self.saved = (config.IG_APP_ID, config.IG_APP_SECRET, config.META_LOGIN_CONFIG_ID, config.LOGIN_MODE)
+        config.IG_APP_ID, config.IG_APP_SECRET = "111", "shh"
+        config.META_LOGIN_CONFIG_ID, config.LOGIN_MODE = "999", "unified"
+        self.orig = meta_api._request
+
+    def tearDown(self):
+        c = self.config
+        c.IG_APP_ID, c.IG_APP_SECRET, c.META_LOGIN_CONFIG_ID, c.LOGIN_MODE = self.saved
+        meta_api._request = self.orig
+
+    def test_authorize_url_uses_config_id(self):
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(meta_api.unified_authorize_url("st")).query))
+        self.assertEqual((q["config_id"], q["client_id"], q["response_type"], q["state"]), ("999", "111", "code", "st"))
+        self.assertNotIn("scope", q)  # permissions come from the configuration, not the URL
+
+    def test_exchange_discovery_and_proof(self):
+        seen = []
+
+        def fake(url, method="GET", data=None, retries=3):
+            u = urllib.parse.urlparse(url)
+            q = dict(urllib.parse.parse_qsl(u.query))
+            seen.append((u.netloc, u.path, q))
+            if u.path.endswith("/oauth/access_token"):
+                return {"access_token": "SUAT", "token_type": "bearer"}
+            if u.path.endswith("/me/assigned_instagram_accounts"):
+                return {"data": [{"id": "177"}]}
+            if u.path.endswith("/177"):
+                return {"id": "177", "username": "chan", "followers_count": 10}
+            raise AssertionError(url)
+
+        meta_api._request = fake
+        tok = meta_api.unified_exchange_code("CODE")
+        self.assertEqual(tok, {"access_token": "SUAT", "expires_in": None})
+        accts = meta_api.Client(tok["access_token"], "facebook").assigned_instagram_accounts()
+        self.assertEqual([a["username"] for a in accts], ["chan"])
+        graph_calls = [c for c in seen if "/oauth/" not in c[1]]
+        self.assertTrue(all(c[0] == "graph.facebook.com" for c in seen))
+        self.assertTrue(all(c[2].get("appsecret_proof") == meta_api.appsecret_proof("SUAT") for c in graph_calls))
+        self.assertNotIn("appsecret_proof", seen[0][2])
+        # Instagram-host clients never send a proof
+        self.assertIsNone(meta_api.Client("x", "instagram")._proof())
+
+
+class InsightsWindowTest(unittest.TestCase):
+    def test_one_day_window_excludes_previous_day_end(self):
+        import datetime as dt
+        d = dt.date(2026, 11, 21)
+        start, end = sync.day_bounds(d)
+        since, until = sync.insights_window(d)
+        # Meta counts a day when its end falls in [since, until]: the previous day ends at `start`.
+        self.assertGreater(since, start)
+        self.assertEqual(until, end)
+        self.assertEqual(until - since, 86400 - 1)
+
+
+class OncePerDayTest(unittest.TestCase):
+    def test_synced_today_and_skip(self):
+        import datetime as dt
+        self.assertFalse(sync.synced_today(None))
+        self.assertTrue(sync.synced_today(sync.now_iso()))
+        yesterday = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=2)).isoformat(timespec="seconds")
+        self.assertFalse(sync.synced_today(yesterday))
+        self.assertGreater(sync.next_sync_at(), sync.now_iso())
+
+        conn = db.connect()
+        conn.execute("INSERT OR REPLACE INTO accounts(id, username, api_host, access_token, active, is_demo, last_synced_at) "
+                     "VALUES ('daily1', 'daily1', 'instagram', 'tok', 1, 0, ?)", (sync.now_iso(),))
+        conn.commit()
+        orig = meta_api._request
+
+        def boom(*a, **k):
+            raise AssertionError("must not call Meta for a channel synced today")
+        meta_api._request = boom
+        try:
+            res = sync.run(only="daily1", log=lambda m: None)
+        finally:
+            meta_api._request = orig
+        self.assertEqual((res["accounts"], res["skipped"], res["api_calls"]), (0, 1, 0))
+
+        meta_api._request = boom
+        try:  # force overrides the rule (it reaches Meta, which this fake refuses)
+            res = sync.run(only="daily1", log=lambda m: None, force=True)
+        finally:
+            meta_api._request = orig
+        self.assertEqual((res["accounts"], res["skipped"]), (1, 0))
+        conn.execute("DELETE FROM accounts WHERE id = 'daily1'")
+        conn.commit()

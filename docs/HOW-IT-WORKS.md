@@ -82,9 +82,19 @@ Both routes return the same data shapes, so everything after this point is ident
 
 1. Writes a "running" row to `sync_log`.
 2. Refreshes Instagram Login tokens that are close to expiry.
-3. Picks every account where `active = 1`, that has a token, and isn't demo data.
+3. Picks every account where `active = 1`, that has a token, and isn't demo data, and **skips any channel already synced this report day** (see below).
 4. Syncs **4 accounts in parallel** (a thread pool). Each account runs `sync_account()`, below.
 5. Records the result (`ok`, `partial` or `failed`) with the number of API calls.
+
+### Once a day per channel
+Each channel syncs at most once per **report day** (Meta's day, `FANOUT_REPORT_TZ`, Pacific by default), because a new day of data only exists after Meta's midnight. The rule holds everywhere:
+- **Sync now** on a channel page or a Settings row. After a sync the button shows **✓ Synced today** and is disabled; hovering it shows when the next sync is possible, in your local time.
+- **Sync all channels** in Settings syncs only the channels that haven't synced today, and is disabled once all have.
+- The daily scheduled job skips channels you already synced by hand that day.
+- The server enforces it too: `POST /api/accounts/{id}/sync` answers 409 when the channel already synced today.
+- A failed sync doesn't count, so you can retry it.
+
+The only way around it is the command line, for repairs: `python3 -m fanout sync --force` (add `--full` to re-read the whole 88-day history, `--only @user` for one channel).
 
 ### `sync_account()` for one account
 
@@ -184,14 +194,20 @@ A CSV with the same columns works the same way: `python3 -m fanout import-instal
 
 The date range buttons (7/14/30/60/90 days) end **yesterday** (Pacific time), because today isn't complete yet. "vs prior" compares with the same number of days immediately before.
 
-### Apps: the switcher in the top bar
-Each channel can belong to one **app**, the mobile app it drives installs to. You set this in Settings. The **App** switcher in the top bar filters the Overview and Reels pages:
+### Filters: App, Channel and date range
+The filter bar under each page title holds three controls: **App**, **Channel** and the date range (7–90 days). The left sidebar holds navigation (Overview, Reels, Settings) and the light/dark switch. On narrow screens the sidebar becomes a strip across the top.
+
+Each channel can belong to one **app**, the mobile app it drives installs to. You set this in Settings. The **App** filter limits the Overview and Reels pages:
 
 - **All apps**: every channel. It adds an **Apps** table that sums each app's channels (views, Δ views, installs, Δ installs, installs per 1K views, CPI, reels). The heatmap is **grouped by app**: apps are ordered by their total, and channels are sorted inside each app. The leaderboard gets an **App** column.
 - **One app**: only that app's channels. Every tile, chart, heatmap row and leaderboard row is limited to them.
 - **No app**: channels not assigned yet. This option only appears when some exist.
 
-The choice is remembered in the browser. Clicking an app's name anywhere (Apps table, heatmap group header, leaderboard, channel page) opens that app. Installs are still matched to channels by UTM key, so an app's installs are the sum of its channels' installs.
+The **Channel** filter lists the channels of the selected app (grouped by app when showing all apps). On the Overview it opens that channel's page; on the Reels page it narrows the table to that channel. **All channels** goes back. Opening a channel that belongs to another app switches the App filter to match.
+
+Every KPI card shows the period's total, the change against the previous period of the same length, and a sparkline of each day. Hover the **i** for what the number means.
+
+The app choice is remembered in the browser. Clicking an app's name anywhere (Apps table, heatmap group header, leaderboard, channel page) opens that app. Installs are still matched to channels by UTM key, so an app's installs are the sum of its channels' installs.
 
 ### Overview
 | Item | How it's calculated |
@@ -210,7 +226,7 @@ The choice is remembered in the browser. Clicking an app's name anywhere (Apps t
 | **Leaderboard** | Per channel: followers, views, Δ views vs prior, a daily sparkline, reels posted, reel views per reel, installs, installs per 1K views, CPM, CPI, net followers, and the top reel posted in the range (highest latest lifetime views). Click any column to sort and any row to open the channel. |
 
 ### Channel page
-KPI tiles for that channel, the same daily charts, link-in-bio taps (Meta's `profile_links_taps` + `website_clicks`, the step before your UTM tracking), a **Top reels** strip for that channel (same ranking as on the Overview), and the reel table:
+KPI tiles for that channel, the same daily charts, **bio link clicks** (your own UTM clicks from Metabase when `METABASE_CLICKS_COL` is set; otherwise Meta's `website_clicks`, labelled "Bio link taps (Meta)". Meta's count is often near zero even when the profile has a bio link, and its `profile_links_taps` only counts the call, email, address and text buttons, so Fanout no longer adds it in), a **Top reels** strip for that channel (same ranking as on the Overview), and the reel table:
 - **Views (lifetime)**: the latest snapshot's total.
 - **Views this period**: the sum of that reel's daily gains inside the selected range (section 5).
 - **Day-1 views**: gain on its posting day. This is the quickest read on whether a hook worked.
@@ -267,6 +283,7 @@ You can query it directly: `sqlite3 data/fanout.db "SELECT date, views FROM acco
 | `POST /api/sync` `{full}` | Starts a background sync (one job at a time) |
 | `POST /api/import/metabase` | Starts a background import |
 | `GET /api/job` | Live log of the running job |
+| `POST /api/accounts/{id}/sync` | Sync one channel now. 409 if it already synced today, it's paused, or another job is running |
 | `POST /api/accounts/{id}/update` `{utm_key, active, app_id}` | Edit mapping, pause, or move the channel to an app (`app_id: null` = no app) |
 | `POST /api/accounts/{id}/forget` | Delete all data for the account |
 | `POST /api/costs` `{account_id, amount, start, end, note}` | Add spend |

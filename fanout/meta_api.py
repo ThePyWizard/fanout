@@ -2,10 +2,12 @@
 
 Two hosts, same shapes:
   * graph.instagram.com  - Instagram API with Instagram Login (no Facebook Page needed)
-  * graph.facebook.com   - Instagram API with Facebook Login (Page-linked accounts, system-user tokens)
+  * graph.facebook.com   - Instagram API with Unified Login or Facebook Login (system-user tokens)
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import time
 import urllib.error
@@ -73,18 +75,30 @@ def _redact(url: str) -> str:
 class Client:
     def __init__(self, token: str, host: str = "instagram"):
         self.token = token
+        self.host = host
         self.base = f"{HOSTS[host]}/{config.GRAPH_VERSION}"
         self.calls = 0
+
+    def _proof(self) -> str | None:
+        if self.host == "facebook" and config.APPSECRET_PROOF and config.IG_APP_SECRET:
+            return appsecret_proof(self.token)
+        return None
 
     def get(self, path: str, **params) -> dict:
         params = {k: v for k, v in params.items() if v is not None}
         params["access_token"] = self.token
+        proof = self._proof()
+        if proof:
+            params["appsecret_proof"] = proof
         url = f"{self.base}/{path.lstrip('/')}?{urllib.parse.urlencode(params)}"
         self.calls += 1
         return _request(url)
 
     def get_url(self, url: str) -> dict:
-        """Follow a paging.next URL (it already carries the token)."""
+        """Follow a paging.next URL (it already carries the token; add the proof if Meta left it out)."""
+        proof = self._proof()
+        if proof and "appsecret_proof=" not in url:
+            url += ("&" if "?" in url else "?") + "appsecret_proof=" + proof
         self.calls += 1
         return _request(url)
 
@@ -146,6 +160,22 @@ class Client:
                 out.append((v.get("end_time", ""), v.get("value", 0)))
         return out
 
+    # ---- Unified Login discovery ---------------------------------------
+    def assigned_instagram_accounts(self) -> list[dict]:
+        """Instagram accounts the client shared with this app during Unified Login, with their profiles."""
+        page = self.get("me/assigned_instagram_accounts", limit=100)
+        ids = []
+        while True:
+            for item in page.get("data", []):
+                i = item.get("id") or item.get("instagram_account_id") or item.get("ig_id")
+                if i:
+                    ids.append(str(i))
+            nxt = (page.get("paging") or {}).get("next")
+            if not nxt:
+                break
+            page = self.get_url(nxt)
+        return [self.profile(i) for i in dict.fromkeys(ids)]
+
     # ---- Facebook Login discovery -------------------------------------
     def pages_with_instagram(self) -> list[dict]:
         fields = "name,instagram_business_account{id,username,name,profile_picture_url,followers_count,media_count}"
@@ -159,6 +189,37 @@ class Client:
             if not nxt:
                 return found
             page = self.get_url(nxt)
+
+
+def appsecret_proof(token: str) -> str:
+    """HMAC-SHA256 of the access token keyed with the app secret, as Meta's "Require app secret" expects."""
+    return hmac.new(config.IG_APP_SECRET.encode(), token.encode(), hashlib.sha256).hexdigest()
+
+
+# ---- Unified Login (Facebook Login for Business with a configuration) ---
+def unified_authorize_url(state: str) -> str:
+    q = urllib.parse.urlencode({
+        "client_id": config.IG_APP_ID,
+        "redirect_uri": config.IG_REDIRECT_URI,
+        "config_id": config.META_LOGIN_CONFIG_ID,
+        "response_type": "code",
+        "override_default_response_type": "true",
+        "state": state,
+    })
+    return f"https://www.facebook.com/{config.GRAPH_VERSION}/dialog/oauth?{q}"
+
+
+def unified_exchange_code(code: str) -> dict:
+    """code -> Business Integration System User access token. Returns {access_token, expires_in or None}."""
+    q = urllib.parse.urlencode({
+        "client_id": config.IG_APP_ID,
+        "client_secret": config.IG_APP_SECRET,
+        "redirect_uri": config.IG_REDIRECT_URI,
+        "code": code,
+    })
+    res = _request(f"{HOSTS['facebook']}/{config.GRAPH_VERSION}/oauth/access_token?{q}")
+    exp = res.get("expires_in")
+    return {"access_token": res["access_token"], "expires_in": int(exp) if exp else None}
 
 
 # ---- Business Login for Instagram (OAuth) ------------------------------

@@ -33,6 +33,16 @@ def day_bounds(d: dt.date) -> tuple[int, int]:
     return int(start.timestamp()), int(end.timestamp())
 
 
+def insights_window(d: dt.date) -> tuple[int, int]:
+    """since/until for one day of total_value account insights.
+
+    Meta includes a day when that day's *end* falls inside [since, until]. Midnight-to-midnight would
+    catch the end of the previous day too and double every number, so start one second after midnight.
+    """
+    start, end = day_bounds(d)
+    return start + 1, end
+
+
 def to_local_date(iso: str) -> str:
     ts = dt.datetime.strptime(iso.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S%z")
     return ts.astimezone(TZ).date().isoformat()
@@ -40,6 +50,26 @@ def to_local_date(iso: str) -> str:
 
 def now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+# ---- once a day per channel --------------------------------------------
+# A "day" is the report day (Meta's day, FANOUT_REPORT_TZ): new data only exists once it rolls over.
+def synced_today(last_synced_at: str | None) -> bool:
+    if not last_synced_at:
+        return False
+    try:
+        ts = dt.datetime.fromisoformat(last_synced_at)
+    except ValueError:
+        return False
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    return ts.astimezone(TZ).date() == today_local()
+
+
+def next_sync_at() -> str:
+    """When the next report day starts (UTC ISO): the earliest a channel synced today can sync again."""
+    start = dt.datetime.combine(today_local() + dt.timedelta(days=1), dt.time(0), TZ)
+    return start.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
 
 
 # ---------------------------------------------------------------------------
@@ -122,7 +152,7 @@ def sync_account(account_id: str, full: bool = False) -> dict:
         recent = {today - dt.timedelta(days=i) for i in range(1, REFETCH_RECENT_DAYS + 1)}
         todo = [d for d in days if full or d.isoformat() not in have or d in recent]
         for d in todo:
-            since, until = day_bounds(d)
+            since, until = insights_window(d)
             base = _fetch_tolerant(conn, f"user:{host}", ACCOUNT_METRICS,
                                    lambda ms: client.user_insights_total(acc["id"], ms, since, until))
             reel_views = None
@@ -231,7 +261,8 @@ def _num(v):
     return v
 
 
-def run(full: bool = False, only: str | None = None, workers: int = 4, log=print) -> dict:
+def run(full: bool = False, only: str | None = None, workers: int = 4, log=print, force: bool = False) -> dict:
+    """Sync active channels. A channel already synced this report day is skipped unless force=True."""
     conn = db.connect()
     started = now_iso()
     cur = conn.execute("INSERT INTO sync_log(started_at, kind, status) VALUES (?, 'instagram', 'running')", (started,))
@@ -240,12 +271,17 @@ def run(full: bool = False, only: str | None = None, workers: int = 4, log=print
     notes = refresh_tokens(conn)
     for n in notes:
         log(n)
-    q = "SELECT id, username FROM accounts WHERE active = 1 AND is_demo = 0 AND access_token IS NOT NULL"
+    q = ("SELECT id, username, last_synced_at FROM accounts "
+         "WHERE active = 1 AND is_demo = 0 AND access_token IS NOT NULL")
     args: tuple = ()
     if only:
         q += " AND (username = ? OR id = ?)"
         args = (only.lstrip("@"), only)
     accounts = conn.execute(q, args).fetchall()
+    skipped = [] if force else [a for a in accounts if synced_today(a["last_synced_at"])]
+    for a in skipped:
+        log(f"@{a['username']}: already synced today, skipped (next sync after {next_sync_at()} UTC)")
+    accounts = [a for a in accounts if a not in skipped]
     results = []
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futs = {pool.submit(sync_account, a["id"], full): a["username"] for a in accounts}
@@ -260,9 +296,10 @@ def run(full: bool = False, only: str | None = None, workers: int = 4, log=print
     errors = [r for r in results if r.get("error")]
     calls = sum(r.get("api_calls", 0) for r in results)
     status = "ok" if not errors else ("partial" if len(errors) < len(results) else "failed")
-    detail = f"{len(results)} accounts, {len(errors)} errors" + ("; " + "; ".join(notes) if notes else "")
+    detail = (f"{len(results)} accounts, {len(errors)} errors" + (f", {len(skipped)} already synced today" if skipped else "")
+              + ("; " + "; ".join(notes) if notes else ""))
     conn.execute("UPDATE sync_log SET finished_at = ?, status = ?, detail = ?, api_calls = ? WHERE id = ?",
                  (now_iso(), status, detail, calls, log_id))
     conn.commit()
     conn.close()
-    return {"status": status, "accounts": len(results), "errors": len(errors), "api_calls": calls}
+    return {"status": status, "accounts": len(results), "errors": len(errors), "skipped": len(skipped), "api_calls": calls}

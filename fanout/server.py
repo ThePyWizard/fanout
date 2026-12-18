@@ -114,7 +114,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._redirect("/#/settings?err=" + urllib.parse.quote("Set IG_APP_ID and IG_APP_SECRET in .env first"))
                 state = secrets.token_urlsafe(24)
                 _oauth_states[state] = time.time()
-                return self._redirect(meta_api.instagram_authorize_url(state))
+                url = (meta_api.unified_authorize_url if config.LOGIN_MODE == "unified" else meta_api.instagram_authorize_url)(state)
+                return self._redirect(url)
             if path == "/auth/instagram/callback":
                 return self._oauth_callback(q)
             if path == "/privacy":
@@ -163,6 +164,8 @@ class Handler(BaseHTTPRequestHandler):
             accts = [dict(r) for r in conn.execute(
                 "SELECT id, username, name, api_host, token_expires_at, utm_key, active, is_demo, connected_at, "
                 "last_synced_at, last_error, followers_count, app_id FROM accounts ORDER BY is_demo, username")]
+            for a in accts:
+                a["synced_today"] = sync.synced_today(a["last_synced_at"])
             return self._json({
                 "accounts": accts,
                 "apps": analytics.apps(conn, False)["apps"],
@@ -171,8 +174,10 @@ class Handler(BaseHTTPRequestHandler):
                 "config": {"instagram_login": bool(config.IG_APP_ID and config.IG_APP_SECRET),
                            "metabase": bool(config.METABASE_URL and config.METABASE_API_KEY and config.METABASE_CARD_ID),
                            "graph_version": config.GRAPH_VERSION, "redirect_uri": config.IG_REDIRECT_URI,
+                           "login_mode": config.LOGIN_MODE,
                            "report_tz": config.REPORT_TZ},
                 "job": {k: _job[k] for k in ("running", "kind", "started", "result")} | {"log": _job["log"][-40:]},
+                "next_sync_at": sync.next_sync_at(),
             })
         if path == "/api/job":
             return self._json({k: _job[k] for k in ("running", "kind", "started", "result")} | {"log": _job["log"][-40:]})
@@ -186,6 +191,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/import/metabase":
             ok = _start_job("metabase", lambda log: metabase.import_metabase())
             return self._json({"started": ok})
+        if path.startswith("/api/accounts/") and path.endswith("/sync"):
+            acc = conn.execute("SELECT id, username, is_demo, active, access_token, last_synced_at FROM accounts WHERE id = ?",
+                               (urllib.parse.unquote(path.split("/")[3]),)).fetchone()
+            if not acc or acc["is_demo"] or not acc["access_token"]:
+                return self._json({"error": "This channel can't be synced (demo or not connected)."}, 400)
+            if not acc["active"]:
+                return self._json({"error": f"@{acc['username']} is paused. Resume it first."}, 409)
+            if sync.synced_today(acc["last_synced_at"]):
+                return self._json({"error": f"@{acc['username']} already synced today. Channels sync once a day.",
+                                   "next_sync_at": sync.next_sync_at()}, 409)
+            ok = _start_job("sync", lambda log: sync.run(only=acc["id"], log=log))
+            return self._json({"started": ok} if ok else {"error": "Another sync or import is running. Try again in a minute."},
+                              200 if ok else 409)
         if path.startswith("/api/accounts/") and path.endswith("/update"):
             acc = urllib.parse.unquote(path.split("/")[3])
             if "utm_key" in body:
@@ -241,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect("/#/settings?err=" + urllib.parse.quote("Login expired or state mismatch, try again"))
         if "error" in q:
             return self._redirect("/#/settings?err=" + urllib.parse.quote(q.get("error_description", q["error"])))
+        if config.LOGIN_MODE == "unified":
+            return self._unified_callback(q["code"].split("#")[0])
         tok = meta_api.instagram_exchange_code(q["code"].split("#")[0])
         client = meta_api.Client(tok["access_token"], "instagram")
         me = client.get("me", fields="user_id,username,name,profile_picture_url,followers_count,media_count")
@@ -258,6 +278,33 @@ class Handler(BaseHTTPRequestHandler):
               me.get("media_count"), tok["access_token"], int(time.time()) + tok["expires_in"]))
         conn.commit()
         return self._redirect("/#/settings?ok=" + urllib.parse.quote(f"Connected @{me.get('username')}"))
+
+
+    def _unified_callback(self, code: str):
+        try:
+            tok = meta_api.unified_exchange_code(code)
+            accounts = meta_api.Client(tok["access_token"], "facebook").assigned_instagram_accounts()
+        except meta_api.GraphError as e:
+            return self._redirect("/#/settings?err=" + urllib.parse.quote(f"Meta refused the login: {e}"))
+        if not accounts:
+            return self._redirect("/#/settings?err=" + urllib.parse.quote(
+                "Login worked, but no Instagram account was shared. Log in again and tick the account."))
+        expires = int(time.time()) + tok["expires_in"] if tok["expires_in"] else None
+        conn = db.connect()
+        for me in accounts:
+            conn.execute("""
+                INSERT INTO accounts(id, username, name, profile_picture_url, followers_count, media_count, api_host,
+                                     access_token, token_expires_at, connected_at)
+                VALUES (?,?,?,?,?,?,'facebook',?,?,datetime('now'))
+                ON CONFLICT(id) DO UPDATE SET username=excluded.username, name=excluded.name,
+                  profile_picture_url=excluded.profile_picture_url, followers_count=excluded.followers_count,
+                  media_count=excluded.media_count, api_host='facebook', access_token=excluded.access_token,
+                  token_expires_at=excluded.token_expires_at, active=1, last_error=NULL
+            """, (str(me["id"]), me.get("username", me["id"]), me.get("name"), me.get("profile_picture_url"),
+                  me.get("followers_count"), me.get("media_count"), tok["access_token"], expires))
+        conn.commit()
+        names = ", ".join("@" + (m.get("username") or str(m["id"])) for m in accounts)
+        return self._redirect("/#/settings?ok=" + urllib.parse.quote(f"Connected {names}"))
 
 
 def serve():

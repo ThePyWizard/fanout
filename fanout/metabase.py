@@ -2,8 +2,8 @@
 
 The saved question should return one row per (day, UTM value) with an installs count, e.g.
 
-    date        | utm_source        | installs
-    2026-12-01  | roadtrip.diaries  | 42
+    date        | utm_campaign      | installs | clicks
+    2026-12-01  | roadtrip.diaries  | 42       | 310
 
 Column names are configurable in .env. UTM values are matched to channels by each
 account's `utm_key` (defaults to its username, case-insensitive). Unmatched values are
