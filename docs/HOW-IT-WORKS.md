@@ -205,11 +205,12 @@ The choice is remembered in the browser. Clicking an app's name anywhere (Apps t
 | **Net followers** | follows − unfollows per day (or Meta's `follower_count` where that's all there is). |
 | **Daily views chart** | All views (filled) and reel views (line) per day. Grey dots under the axis mark days reels were posted, and bigger dots mean more reels. |
 | **Daily installs chart** | Installs per day. Hover shows installs per 1K views for that day. |
+| **Top reels** | The 8 reels with the most **views gained inside the range** across the selected app's channels (section 5), wherever they were posted, so an older reel still picking up views can rank. Each card shows the cover (`thumbnail_url`), views this period, caption, channel, posted date and lifetime views. The cover opens the reel on Instagram (`permalink`). Meta's cover links expire. The sync refreshes them for reels from the last `FANOUT_REEL_WEEKLY_DAYS` days, and a cover that no longer loads shows a plain placeholder. |
 | **Daily pulse (heatmap)** | One row per channel, one square per day. The metric can be Views, Reel views, Installs or Installs/1K views. **vs own range** shades each row against that channel's own best day, so a small channel's good day still stands out. **across channels** uses one scale for all. A small bar under a square means a reel was posted that day. **Sort: momentum** puts channels whose second half of the range beat the first half at the top. |
 | **Leaderboard** | Per channel: followers, views, Δ views vs prior, a daily sparkline, reels posted, reel views per reel, installs, installs per 1K views, CPM, CPI, net followers, and the top reel posted in the range (highest latest lifetime views). Click any column to sort and any row to open the channel. |
 
 ### Channel page
-KPI tiles for that channel, the same daily charts, link-in-bio taps (Meta's `profile_links_taps` + `website_clicks`, the step before your UTM tracking), and the reel table:
+KPI tiles for that channel, the same daily charts, link-in-bio taps (Meta's `profile_links_taps` + `website_clicks`, the step before your UTM tracking), a **Top reels** strip for that channel (same ranking as on the Overview), and the reel table:
 - **Views (lifetime)**: the latest snapshot's total.
 - **Views this period**: the sum of that reel's daily gains inside the selected range (section 5).
 - **Day-1 views**: gain on its posting day. This is the quickest read on whether a hook worked.

@@ -186,6 +186,7 @@
           <span class="sub">from link-in-bio UTM attribution</span></div>
           <div id="chInstalls"></div></div>
       </div>
+      ${topReelsCard(d.top_reels || [], { span: `${fmt.date(d.dates[0])} to ${fmt.date(d.dates[n - 1])}`, showChannel: true })}
       ${byApp ? `<div class="card section">
         <div class="card-head"><h2>Apps</h2><span class="sub">each app's channels added together · open an app to see only its channels</span></div>
         <div class="table-wrap" id="appsBoard"></div>
@@ -270,6 +271,30 @@
   }
 
   // One row per app (plus channels with no app), each the sum of its channels.
+  // Top reels strip: the reels that gained the most views in the period, as cover cards.
+  function topReelsCard(reels, { span, showChannel }) {
+    if (!reels.length) return "";
+    const items = reels.map((r, i) => {
+      const href = r.permalink || `#/channel/${encodeURIComponent(r.account_id)}`;
+      const ext = r.permalink ? ` target="_blank" rel="noopener"` : "";
+      const label = `${i + 1}. ${showChannel ? "@" + r.username + ", " : ""}${fmt.full(r.views_in_range)} views this period${r.permalink ? ", opens on Instagram" : ""}`;
+      return `<li class="tr-item">
+        <a class="tr-media" href="${esc(href)}"${ext} aria-label="${esc(label)}">
+          ${r.thumbnail_url ? `<img src="${esc(r.thumbnail_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
+          <span class="tr-rank" aria-hidden="true">${i + 1}</span>
+          ${r.permalink ? `<span class="tr-open" aria-hidden="true">↗</span>` : ""}
+        </a>
+        <div class="tr-views"><b>${fmt.num(r.views_in_range)}</b> <span class="sub">this period</span></div>
+        <div class="tr-caption">${esc(r.caption || "untitled")}</div>
+        <div class="tr-meta sub">${showChannel ? `<a href="#/channel/${encodeURIComponent(r.account_id)}">@${esc(r.username)}</a> · ` : ""}posted ${fmt.date(r.posted_date)}${r.lifetime_views != null ? ` · ${fmt.num(r.lifetime_views)} lifetime` : ""}</div>
+      </li>`;
+    }).join("");
+    return `<div class="card section">
+      <div class="card-head"><h2>Top reels</h2><span class="sub">most views gained ${esc(span)}, including older reels still picking up views · open one on Instagram from its cover</span></div>
+      <ol class="top-reels">${items}</ol>
+    </div>`;
+  }
+
   function renderAppsBoard(d) {
     const groups = [...state.apps.apps.map(a => ({ id: String(a.id), name: a.name })), { id: "none", name: "No app" }]
       .map(g => ({ ...g, chans: d.channels.filter(c => String(c.app_id ?? "none") === g.id) }))
@@ -491,6 +516,9 @@
           <div class="card"><div class="card-head"><h2>Daily installs</h2><span class="sub">link-in-bio UTM</span></div><div id="cI"></div></div>
           <div class="card"><div class="card-head"><h2>Link-in-bio taps</h2><span class="sub">from Meta, before your UTM tracking</span></div><div id="cT"></div></div>
         </div>
+        ${topReelsCard(d.reels.filter(r => r.views_in_range > 0).sort((x, y) => y.views_in_range - x.views_in_range).slice(0, 8)
+          .map(r => ({ ...r, account_id: a.id, username: a.username, lifetime_views: r.lifetime.views })),
+          { span: `${fmt.date(d.dates[0])} to ${fmt.date(d.dates[d.dates.length - 1])}`, showChannel: false })}
         <div class="card" id="reelDetail" hidden></div>
         <div class="card"><div class="card-head"><h2>Reels</h2><span class="sub">views gained in this period come from day-over-day snapshots · click a reel for its daily curve</span></div><div class="table-wrap" id="cR"></div></div>
       </div>`;

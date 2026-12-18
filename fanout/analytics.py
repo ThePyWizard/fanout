@@ -82,6 +82,40 @@ def has_real_accounts(conn) -> bool:
     return conn.execute("SELECT 1 FROM accounts WHERE is_demo = 0 LIMIT 1").fetchone() is not None
 
 
+TOP_REELS = 8
+
+
+def top_reels(conn: sqlite3.Connection, ids: list[str], window: list[str], n: int = TOP_REELS) -> list[dict]:
+    """The reels that gained the most views inside `window`, wherever they were posted, best first."""
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    rows = conn.execute(f"""
+        SELECT r.id, r.account_id, a.username, a.app_id, r.permalink, r.caption, r.thumbnail_url, r.posted_date
+        FROM reels r JOIN accounts a ON a.id = r.account_id
+        WHERE r.account_id IN ({ph})
+          AND EXISTS (SELECT 1 FROM reel_snapshots s WHERE s.reel_id = r.id AND s.snap_date >= ?)
+    """, (*ids, window[0])).fetchall()
+    if not rows:
+        return []
+    snaps = defaultdict(list)
+    rph = ",".join("?" * len(rows))
+    for s in conn.execute(f"SELECT * FROM reel_snapshots WHERE reel_id IN ({rph}) ORDER BY snap_date",
+                          [r["id"] for r in rows]):
+        snaps[s["reel_id"]].append(s)
+    days = set(window)
+    out = []
+    for r in rows:
+        ss = snaps[r["id"]]
+        gained = reel_daily_views(ss, r["posted_date"])
+        in_window = round(sum(v for d, v in gained.items() if d in days))
+        if in_window <= 0:
+            continue
+        out.append({**dict(r), "views_in_range": in_window, "lifetime_views": ss[-1]["views"] if ss else None})
+    out.sort(key=lambda x: x["views_in_range"], reverse=True)
+    return out[:n]
+
+
 def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) -> dict:
     dates = date_range(days * 2)
     cur_dates, prev_dates = dates[days:], dates[:days]
@@ -146,7 +180,8 @@ def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) -> 
     has_costs = conn.execute(f"SELECT 1 FROM costs WHERE account_id IN ({ph}) LIMIT 1", ids).fetchone()
     return {"dates": cur_dates, "prev_dates": prev_dates, "channels": channels, "demo": demo_mode,
             "has_installs": bool(has_installs), "has_costs": bool(has_costs),
-            "report_tz": config.REPORT_TZ, "settle_days": SETTLE_DAYS, "app": app or "all", **app_list}
+            "report_tz": config.REPORT_TZ, "settle_days": SETTLE_DAYS, "app": app or "all",
+            "top_reels": top_reels(conn, ids, cur_dates), **app_list}
 
 
 def channel(conn: sqlite3.Connection, account_id: str, days: int) -> dict | None:
