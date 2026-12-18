@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS: runs the sync + Metabase import every day at 06:30 local time.
+     Edit the two paths, then:  cp deploy/com.fanout.sync.plist ~/Library/LaunchAgents/ &&
+     launchctl load ~/Library/LaunchAgents/com.fanout.sync.plist
+     On a Linux server use cron instead:
+     30 6 * * * cd /srv/fanout && python3 -m fanout sync && python3 -m fanout import-metabase -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.fanout.sync</string>
+  <key>WorkingDirectory</key><string>/path/to/fanout</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>/opt/homebrew/bin/python3 -m fanout sync; /opt/homebrew/bin/python3 -m fanout import-metabase</string>
+  </array>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>6</integer><key>Minute</key><integer>30</integer></dict>
+  <key>StandardOutPath</key><string>/path/to/fanout/data/sync.log</string>
+  <key>StandardErrorPath</key><string>/path/to/fanout/data/sync.log</string>
+</dict>
+</plist>

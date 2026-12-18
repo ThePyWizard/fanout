@@ -1,0 +1,15 @@
+.env
+data/
+__pycache__/
+*.pyc
+.DS_Store
+*.db
+*.db-shm
+*.db-wal
+*.log
+.venv/
+
+# personal tooling and design-review artefacts, not part of Fanout
+.claude/
+.impeccable/
+PRODUCT.md
