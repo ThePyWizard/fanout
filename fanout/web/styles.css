@@ -408,6 +408,10 @@ code { background: var(--surface-2); padding: 1px 6px; border-radius: 6px; font-
 .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--accent-ink); font-weight: 600; font-size: 13px; padding: 6px 8px; border-radius: 7px; cursor: pointer; }
 .pw-toggle:hover { background: var(--hover); }
 .login-submit { width: 100%; min-height: 44px; font-size: 15px; }
+.login-card form { display: flex; flex-direction: column; gap: 14px; }
+.google-btn { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; min-height: 44px;
+  font-size: 15px; font-weight: 500; text-decoration: none; }
+.google-btn svg { flex: none; }
 .login-submit:disabled, .pw-wrap input:disabled { opacity: .55; cursor: not-allowed; }
 .login-help { margin: 2px 0 0; color: var(--text-secondary); font-size: 12.5px; }
 .login-error { margin: 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--down); color: var(--down); background: color-mix(in srgb, var(--down) 7%, transparent); font-weight: 500; }

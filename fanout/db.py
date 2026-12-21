@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-    last_seen INTEGER NOT NULL, pw_fp TEXT NOT NULL, user_agent TEXT
+    last_seen INTEGER NOT NULL, pw_fp TEXT NOT NULL, user_agent TEXT, email TEXT
 );
 -- failed sign-ins, for rate limiting; client is a hash of the address, never the address itself
 CREATE TABLE IF NOT EXISTS login_attempts (client TEXT NOT NULL, at INTEGER NOT NULL);
@@ -259,8 +259,9 @@ CREATE TABLE IF NOT EXISTS sync_log (
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
-    last_seen BIGINT NOT NULL, pw_fp TEXT NOT NULL, user_agent TEXT
+    last_seen BIGINT NOT NULL, pw_fp TEXT NOT NULL, user_agent TEXT, email TEXT
 );
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS email TEXT;
 -- failed sign-ins, for rate limiting; client is a hash of the address, never the address itself
 CREATE TABLE IF NOT EXISTS login_attempts (client TEXT NOT NULL, at BIGINT NOT NULL);
 -- "Request sync" from the hosted dashboard; the machine with the tokens picks these up
@@ -452,6 +453,9 @@ def _migrate(conn) -> None:
         conn.commit()
     if "store_clicks" not in {r["name"] for r in conn.execute("PRAGMA table_info(installs_daily)")}:
         conn.execute("ALTER TABLE installs_daily ADD COLUMN store_clicks INTEGER")
+        conn.commit()
+    if "email" not in {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}:
+        conn.execute("ALTER TABLE sessions ADD COLUMN email TEXT")
         conn.commit()
     if "has_token" not in cols:
         conn.execute("ALTER TABLE accounts ADD COLUMN has_token INTEGER NOT NULL DEFAULT 0")

@@ -1,6 +1,7 @@
 """HTTP server: JSON API, OAuth connect flow, and the static dashboard."""
 from __future__ import annotations
 
+import base64
 import html
 import json
 import mimetypes
@@ -12,7 +13,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import analytics, auth, config, costs, db, meta_api, posthog, sync, tokens
+from . import analytics, auth, config, costs, db, google_auth, meta_api, posthog, sync, tokens
 
 WEB = Path(__file__).resolve().parent / "web"
 _oauth_states: dict[str, float] = {}
@@ -47,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- helpers -------------------------------------------------------
     # Reachable without signing in: the sign-in page and what it needs, plus Meta's required pages.
-    PUBLIC = {"/login", "/privacy", "/data-deletion", "/styles.css", "/mark.svg"}
+    PUBLIC = {"/login", "/privacy", "/data-deletion", "/styles.css", "/mark.svg", "/auth/google", "/auth/google/callback"}
 
     def _cookie(self, name: str) -> str | None:
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -105,7 +106,18 @@ class Handler(BaseHTTPRequestHandler):
     def _login_page(self, error: str = "", nxt: str = "/", status: int = 200, disabled: bool = False):
         page = (WEB / "login.html").read_text()
         err = f'<p class="login-error" role="alert">{html.escape(error)}</p>' if error else ""
-        page = (page.replace("{{error}}", err).replace("{{next}}", html.escape(self._safe_next(nxt), quote=True))
+        google = ""
+        if auth.google_enabled():
+            href = "/auth/google?next=" + urllib.parse.quote(self._safe_next(nxt), safe="")
+            google = (f'<a class="btn primary google-btn" id="googleBtn" href="{html.escape(href, quote=True)}">'
+                      '<svg viewBox="0 0 48 48" width="18" height="18" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="m6.3 14.7 6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>'
+                      'Sign in with Google</a>'
+                      '<p class="login-help">Use your work Google account. You\'ll stay signed in on this device for 7 days.</p>')
+        if not auth.password_enabled():
+            start, end = page.find("<!--pw-->"), page.find("<!--/pw-->")
+            page = page[:start] + page[end + len("<!--/pw-->"):]
+        page = (page.replace("{{error}}", err).replace("{{google}}", google)
+                .replace("{{next}}", html.escape(self._safe_next(nxt), quote=True))
                 .replace("{{disabled}}", "disabled" if disabled else ""))
         body = page.encode()
         self.send_response(status)
@@ -126,6 +138,8 @@ class Handler(BaseHTTPRequestHandler):
         nxt = self._safe_next(form.get("next", "/"))
         if not auth.enabled():
             return self._redirect(nxt, 303)
+        if not auth.password_enabled():
+            return self._login_page("Sign in with your Google account.", nxt, 400)
         client = self._client()
         conn = db.connect()
         try:
@@ -140,7 +154,53 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
         self.send_response(303)
-        self._set_session_cookie(token, auth.SESSION_DAYS * 86400)
+        self._set_session_cookie(token, auth.session_days() * 86400)
+        self.send_header("Location", nxt)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    # ---- Google sign-in ----------------------------------------------
+    OAUTH_COOKIE = "fanout_google"
+
+    def _google_start(self, q):
+        if not auth.google_enabled():
+            return self._redirect("/login", 303)
+        state, nonce, verifier = (secrets.token_urlsafe(24), secrets.token_urlsafe(24), secrets.token_urlsafe(48))
+        nxt = self._safe_next(q.get("next", "/"))
+        # Held in a short-lived cookie rather than server memory, so it works on a serverless host.
+        val = base64.urlsafe_b64encode(json.dumps({"s": state, "n": nonce, "v": verifier, "next": nxt}).encode()).decode()
+        self.send_response(302)
+        self.send_header("Set-Cookie", f"{self.OAUTH_COOKIE}={val}; Path=/auth/google; HttpOnly; SameSite=Lax; Max-Age=600"
+                         + ("; Secure" if self._https() else ""))
+        self.send_header("Location", google_auth.authorize_url(state, nonce, verifier))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _google_callback(self, q):
+        if not auth.google_enabled():
+            return self._redirect("/login", 303)
+        try:
+            saved = json.loads(base64.urlsafe_b64decode(self._cookie(self.OAUTH_COOKIE) or ""))
+        except (ValueError, TypeError):
+            saved = {}
+        nxt = self._safe_next(saved.get("next", "/"))
+        if "error" in q:
+            return self._login_page("Google sign-in was cancelled.", nxt, 400)
+        if not saved.get("s") or not secrets.compare_digest(str(q.get("state", "")), saved["s"]):
+            return self._login_page("That sign-in link expired or came from another browser. Try again.", nxt, 400)
+        try:
+            claims = google_auth.exchange(q.get("code", ""), saved["v"], saved["n"])
+            email = google_auth.allowed_email(claims)
+        except google_auth.GoogleSignInError as e:
+            return self._login_page(str(e), nxt, 403)
+        conn = db.connect()
+        try:
+            token = auth.create(conn, self.headers.get("User-Agent", ""), email=email)
+        finally:
+            conn.close()
+        self.send_response(303)
+        # One Set-Cookie only (some serverless runtimes keep just one); the sign-in cookie expires in 10 min anyway.
+        self._set_session_cookie(token, auth.session_days() * 86400)
         self.send_header("Location", nxt)
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -202,7 +262,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self._redirect(self._safe_next(q.get("next", "/")), 303)
                 return self._login_page(nxt=q.get("next", "/"))
             if path == "/api/session":
-                return self._json({"auth": auth.enabled(), "hosted": config.HOSTED})
+                email = None
+                if auth.enabled():
+                    conn = db.connect()
+                    try:
+                        email = auth.email_for(conn, self._cookie(auth.COOKIE))
+                    finally:
+                        conn.close()
+                return self._json({"auth": auth.enabled(), "hosted": config.HOSTED, "email": email})
+            if path == "/auth/google":
+                return self._google_start(q)
+            if path == "/auth/google/callback":
+                return self._google_callback(q)
             if path.startswith("/api/"):
                 return self._api_get(path, q)
             if path in ("/connect/instagram", "/auth/instagram/callback") and config.HOSTED:

@@ -1048,7 +1048,9 @@
   api("/api/session").then(s => {
     if (s.hosted && !state.hosted) { state.hosted = true; document.body.classList.add("hosted"); route(); }
     if (!s.auth) return;
-    document.getElementById("signOut").hidden = false;
+    const so = document.getElementById("signOut");
+    so.hidden = false;
+    if (s.email) { so.title = `Signed in as ${s.email}`; so.setAttribute("aria-label", `Sign out ${s.email}`); }
     document.querySelector(".side-foot").classList.add("has-auth");
   }).catch(() => {});
   const savedTheme = localStorage.getItem("fanout.theme");

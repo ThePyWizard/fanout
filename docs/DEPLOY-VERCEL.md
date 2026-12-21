@@ -47,12 +47,30 @@ The database role enforces the same split, so a leaked Vercel setting can't chan
    |---|---|
    | `DATABASE_URL` | the `fanout_web` transaction-pooler string from step 1 |
    | `FANOUT_DB_SCHEMA` | `fanout` |
-   | `FANOUT_DASHBOARD_PASSWORD` | the team sign-in password (use a new one, not the Mac's if that was shared around) |
+   | `FANOUT_GOOGLE_CLIENT_ID` | from step 2b |
+   | `FANOUT_GOOGLE_CLIENT_SECRET` | from step 2b |
+   | `FANOUT_ALLOWED_DOMAINS` | your Google Workspace domain, e.g. `example.com` (comma-separate several) |
+   | `FANOUT_ALLOWED_EMAILS` | optional: individual addresses outside the domain |
    | `FANOUT_PUBLIC_URL` | `https://<your-project>.vercel.app`, or your own domain once added |
    | `FANOUT_REPORT_TZ` | the same as on the Mac, e.g. `America/Los_Angeles` |
 
    Don't add Meta, PostHog or email settings: the hosted side never uses them.
 4. Deploy.
+
+## 2b. Sign in with Google
+
+Only verified Google Workspace accounts on `FANOUT_ALLOWED_DOMAINS` (and any `FANOUT_ALLOWED_EMAILS`) can sign in. The account must belong to the Workspace, not just have a matching address, so personal Gmail accounts can't get in. Sessions last 7 days. With Google on, the shared password is switched off.
+
+1. console.cloud.google.com › create or pick a project in your Workspace organisation.
+2. **Google Auth Platform › Branding**: app name `Fanout`, your support email. **Audience**: choose **Internal**, so only your Workspace's users can ever be offered the sign-in.
+3. **Data access**: no scopes need adding; Fanout asks only for `openid` and `email`.
+4. **Clients › Create client › Web application**:
+   - Authorized redirect URI: `https://<your Vercel domain>/auth/google/callback` (add a second one if you add your own domain later).
+5. Copy the **Client ID** and **Client secret** into Vercel's environment variables (step 2). Don't paste them anywhere else.
+
+Changing the client, secret or allow list signs everyone out. To cut off one person, remove them in Google Workspace; their Fanout session ends within 7 days, or at once if you change the allow list.
+
+If you'd rather use a shared password, leave the Google settings out and set `FANOUT_DASHBOARD_PASSWORD` instead.
 
 ## 3. Let the Mac answer "Request sync"
 

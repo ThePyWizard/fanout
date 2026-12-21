@@ -25,10 +25,13 @@
       <span class="wordmark">fanout</span>
     </div>
 
-    <form class="card login-card" method="post" action="/login" id="loginForm">
+    <div class="card login-card">
       <h1>Sign in</h1>
       <p class="login-sub">Your team's Instagram views, reels and installs.</p>
       {{error}}
+      {{google}}
+      <!--pw-->
+      <form method="post" action="/login" id="loginForm">
       <input type="text" name="username" value="fanout" autocomplete="username" hidden>
       <input type="hidden" name="next" id="next" value="{{next}}">
       <label class="login-field" for="password">Team password
@@ -39,18 +42,26 @@
       </label>
       <button type="submit" class="btn primary login-submit" {{disabled}}>Sign in</button>
       <p class="login-help">Ask the person who runs Fanout for the password. You'll stay signed in on this device for 30 days.</p>
-    </form>
+      </form>
+      <!--/pw-->
+    </div>
 
     <p class="login-foot"><a href="/privacy">Privacy policy</a> · <a href="/data-deletion">Data deletion</a></p>
   </main>
   <script>
     // Keep the page you asked for (the part after # never reaches the server).
-    document.getElementById("loginForm").addEventListener("submit", function () {
+    var form = document.getElementById("loginForm");
+    if (form) form.addEventListener("submit", function () {
       var n = document.getElementById("next");
       if (location.hash && n.value.indexOf("#") < 0) n.value += location.hash;
     });
+    var g = document.getElementById("googleBtn");
+    if (g && location.hash) g.addEventListener("click", function () {
+      var u = new URL(g.href, location.href), n = u.searchParams.get("next") || "/";
+      if (n.indexOf("#") < 0) { u.searchParams.set("next", n + location.hash); g.href = u.pathname + u.search; }
+    });
     var pw = document.getElementById("password"), tg = document.getElementById("pwToggle");
-    tg.addEventListener("click", function () {
+    if (pw && tg) tg.addEventListener("click", function () {
       var show = pw.type === "password";
       pw.type = show ? "text" : "password";
       tg.textContent = show ? "Hide" : "Show";

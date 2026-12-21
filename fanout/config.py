@@ -43,6 +43,12 @@ PUBLIC_URL = get("FANOUT_PUBLIC_URL", f"http://localhost:{PORT}").rstrip("/")
 # ask for one ("Request sync"). On by default on Vercel.
 HOSTED = get("FANOUT_HOSTED") == "1" or os.environ.get("VERCEL") == "1"
 DASHBOARD_PASSWORD = get("FANOUT_DASHBOARD_PASSWORD")  # sign-in page + session cookie when set (see auth.py)
+# Sign in with Google instead of a shared password (see google_auth.py). When the client ID and secret are
+# set, Google replaces the password. Only Workspace accounts on ALLOWED_DOMAINS, plus ALLOWED_EMAILS, get in.
+GOOGLE_CLIENT_ID = get("FANOUT_GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_SECRET = get("FANOUT_GOOGLE_CLIENT_SECRET")
+ALLOWED_DOMAINS = [d.strip().lower().lstrip("@") for d in get("FANOUT_ALLOWED_DOMAINS").split(",") if d.strip()]
+ALLOWED_EMAILS = [e.strip().lower() for e in get("FANOUT_ALLOWED_EMAILS").split(",") if e.strip()]
 
 # Meta / Instagram
 GRAPH_VERSION = get("META_GRAPH_VERSION", "v27.0")

@@ -18,7 +18,8 @@ os.environ["FANOUT_ACCOUNT_BACKFILL_DAYS"] = "5"
 os.environ["DATABASE_URL"] = os.environ.get("FANOUT_TEST_DATABASE_URL", "")
 # and never reach real services: no PostHog key, no mail server (tests that need them fake them)
 for _k in ("POSTHOG_API_KEY", "POSTHOG_PROJECTS", "FANOUT_SMTP_HOST", "FANOUT_SMTP_USER", "FANOUT_SMTP_PASSWORD",
-           "FANOUT_MAIL_FROM", "FANOUT_DIGEST_TO"):
+           "FANOUT_MAIL_FROM", "FANOUT_DIGEST_TO", "FANOUT_GOOGLE_CLIENT_ID", "FANOUT_GOOGLE_CLIENT_SECRET",
+           "FANOUT_ALLOWED_DOMAINS", "FANOUT_ALLOWED_EMAILS", "FANOUT_DASHBOARD_PASSWORD"):
     os.environ[_k] = ""
 if os.environ["DATABASE_URL"]:
     schema = "fanout_test_" + uuid.uuid4().hex[:8]
