@@ -87,6 +87,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _authorized(self) -> bool:
         path = urllib.parse.urlparse(self.path).path
+        if config.HOSTED and not auth.enabled() and path not in ("/privacy", "/data-deletion", "/styles.css", "/mark.svg"):
+            # A hosted dashboard never runs open: with no sign-in configured it shows nothing.
+            msg = ("Sign-in isn't set up yet. Add FANOUT_GOOGLE_CLIENT_ID, FANOUT_GOOGLE_CLIENT_SECRET and "
+                   "FANOUT_ALLOWED_DOMAINS (or FANOUT_DASHBOARD_PASSWORD) to the host's environment, then redeploy.")
+            if path.startswith("/api/"):
+                self._json({"error": msg}, 503)
+            else:
+                body = (f'<!DOCTYPE html><meta charset="utf-8"><title>Fanout</title><link rel="stylesheet" href="/styles.css">'
+                        f'<main class="login-wrap"><div class="card login-card"><h1>Almost there</h1><p>{html.escape(msg)}</p></div></main>').encode()
+                self.send_response(503)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            return False
         if path in self.PUBLIC or self._signed_in():
             return True
         if path.startswith("/api/") or self.command != "GET":

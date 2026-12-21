@@ -10,14 +10,17 @@ from http.server import ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _env  # noqa: E402,F401  (test settings, before fanout is imported)
 
-from fanout import config, db, server, sync  # noqa: E402
+from fanout import auth, config, db, server, sync  # noqa: E402
 
 
 class HostedTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._saved = (config.HOSTED, config.DASHBOARD_PASSWORD)
-        config.HOSTED, config.DASHBOARD_PASSWORD = True, ""   # sign-in itself is covered in test_auth
+        config.HOSTED, config.DASHBOARD_PASSWORD = True, "hosted test password"   # sign-in is covered in test_auth
+        conn = db.connect()
+        cls.cookie = f"{auth.COOKIE}={auth.create(conn, 'test')}"
+        conn.close()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
@@ -35,12 +38,25 @@ class HostedTest(unittest.TestCase):
 
     def req(self, method, path, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        c.request(method, path, body=json.dumps(body) if body is not None else None,
-                  headers={"Content-Type": "application/json"} if body is not None else {})
+        h = {"Cookie": self.cookie}
+        if body is not None:
+            h["Content-Type"] = "application/json"
+        c.request(method, path, body=json.dumps(body) if body is not None else None, headers=h)
         r = c.getresponse()
         data = r.read()
         c.close()
         return r.status, r.getheader("Location"), data
+
+    def test_no_sign_in_configured_shows_nothing(self):
+        saved = config.DASHBOARD_PASSWORD
+        config.HOSTED, config.DASHBOARD_PASSWORD = True, ""
+        try:
+            self.assertEqual(self.req("GET", "/api/overview?days=7")[0], 503)
+            self.assertEqual(self.req("GET", "/")[0], 503)
+            self.assertEqual(self.req("POST", "/api/sync-request", {})[0], 503)
+            self.assertEqual(self.req("GET", "/privacy")[0], 200)      # Meta's required pages stay public
+        finally:
+            config.DASHBOARD_PASSWORD = saved
 
     def test_reads_work(self):
         for path in ("/api/session", "/api/overview?days=7", "/api/settings", "/api/sync-request"):
