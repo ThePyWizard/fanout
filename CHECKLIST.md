@@ -1,6 +1,6 @@
 # Fanout setup checklist
 
-Everything **you** need to do to take Fanout from demo data to your real 30 Instagram channels and their installs. Work through it top to bottom and tick each box as you go. Most steps happen in Meta's or Metabase's own websites, which Fanout can't do for you. Plan on about half a day the first time.
+Everything **you** need to do to take Fanout from demo data to your real 30 Instagram channels and their installs. Work through it top to bottom and tick each box as you go. Most steps happen in Meta's or PostHog's own websites, which Fanout can't do for you. Plan on about half a day the first time.
 
 > **Before you start, pick a connection route.** It changes Part 2.
 > - **Route B, Business Manager system user (recommended):** one token covers every account and never expires. Each Instagram account must be linked to a Facebook Page in your Business Portfolio.
@@ -90,27 +90,18 @@ Fanout is one small Python program with a SQLite file. It needs Python 3.10+ and
 
 - [ ] **5.3 Group channels by app:** in Settings › **Apps**, add one app per mobile app you promote (for example "Roadtrip Planner"). Then, in the **Accounts** table, pick each channel's app from its **App** dropdown. The **App** filter above each page then shows one app's channels at a time, and the **Channel** filter next to it opens any one of them. **All apps** compares the apps side by side. A channel can belong to one app. Deleting an app keeps its channels and data, and leaves them with no app.
 
-## Part 6. Connect Metabase (installs)
+## Part 6. Connect PostHog (bio-link visits and installs)
 
-- [ ] **6.1 Build one saved question** in Metabase that returns **one row per day per channel**:
-
-  | date | utm_campaign | installs | clicks |
-  |---|---|---|---|
-  | 2026-12-01 | roadtrip.diaries | 42 | 310 |
-
-  - Tag every bio link the same way, with the channel in **`utm_campaign`**: `https://yourapp.com/?utm_source=instagram&utm_medium=social&utm_content=link_in_bio&utm_campaign=<username>`. Check for typos such as a trailing `/` after the username, or that channel's installs won't match.
-  - Group by day and by the field holding the channel (`utm_campaign` if you tag links as above).
-  - Filter it to the last 120 days or so. A relative date filter keeps it fresh.
-  - Add a **`clicks`** column (bio-link visits) if you can. Meta's own bio-link tap count is often near zero, so Fanout shows your clicks instead when they're there. `revenue` is optional too.
-  - Note its ID: the number in the URL `/question/123-...`.
-- [ ] **6.2 Check the day definition matches.** Is "date" the install day in UTC, IST or PT? Fanout's Instagram days are Pacific time. If yours are a different timezone, note it. Daily comparisons may be shifted by a few hours, while weekly and monthly totals are unaffected.
-- [ ] **6.3 Create an API key:** Metabase › Admin › Settings › Authentication › **API keys** › Create. Assign it to a group that can **only view the collection holding this question**.
-- [ ] **6.4 Add to `.env`:** `METABASE_URL`, `METABASE_API_KEY`, `METABASE_CARD_ID`, and the column names if yours differ from `date`, `utm_campaign`, `installs` (`METABASE_KEY_COL`), plus `METABASE_CLICKS_COL` for the clicks column.
-- [ ] **6.5 Restart Fanout and import:** Settings › **Import installs from Metabase**, or `python3 -m fanout import-metabase`.
-- [ ] **6.6 Map the channels.** Fanout matches each UTM value to a channel by the channel's **UTM key**, which defaults to its username and ignores capitals and `@`. Look at Settings › *UTM values with no channel*:
+- [ ] **6.1 Tag every bio link the same way,** with the channel in **`utm_campaign`**: `https://yourapp.com/?utm_source=instagram&utm_medium=social&utm_content=link_in_bio&utm_campaign=<username>`. A trailing `/` after the username is ignored.
+- [ ] **6.2 Check the events.** The endpoint counts `$pageview` as a visit, `w2a_store_click` or `app_download_clicked_from_web` as a store click, and `app_first_open_attributed` as an install when it carries `w2a_id` (iOS) or `install_referrer` (Android). If your apps use other event names, edit the query's `event IN (...)` lists.
+- [ ] **6.3 Create the endpoint** in each PostHog project: SQL editor › paste the query from `docs/HOW-IT-WORKS.md` section 6 › save as endpoint `instagram_bio_link_daily`, materialised, refreshed every 6 hours. Days are Pacific time, like Instagram's.
+- [ ] **6.4 Create a personal API key:** PostHog › Settings › Personal API keys › scope **`endpoint:read`** only, limited to those projects.
+- [ ] **6.5 Add to `.env`:** `POSTHOG_API_KEY` and `POSTHOG_PROJECTS` (project IDs, comma-separated; pin a version with `id:version`).
+- [ ] **6.6 Restart Fanout and import:** Settings › **Import from PostHog**, or `python3 -m fanout import-posthog`. After that, every full `sync` does it.
+- [ ] **6.7 Map the channels.** Fanout matches each `utm_campaign` to a channel by the channel's **UTM key**, which defaults to its username and ignores capitals, `@` and a trailing `/`. Look at Settings › *UTM values with no channel*:
   - [ ] Assign each listed value to its channel, or type the right value into that channel's UTM key box.
-  - [ ] Re-run the import. Repeat until that list is empty, apart from values that genuinely aren't Instagram.
-- [ ] **6.7 Spot-check:** one channel's installs for one day in Fanout should equal the same cell in Metabase.
+  - [ ] Re-run the import. Repeat until that list is empty, apart from values that genuinely aren't Instagram channels.
+- [ ] **6.8 Spot-check:** one channel's visits for one day in Fanout should equal the endpoint's row in PostHog.
 
 ## Part 7. Spend (for CPM and CPI)
 
@@ -121,10 +112,11 @@ Fanout is one small Python program with a SQLite file. It needs Python 3.10+ and
 ## Part 8. Schedule the daily run
 
 - [ ] **8.1 Linux server:** run `crontab -e` and add
-  `30 6 * * * cd /srv/fanout && python3 -m fanout sync && python3 -m fanout import-metabase >> data/sync.log 2>&1`
+  `30 6 * * * cd /srv/fanout && python3 -m fanout sync >> data/sync.log 2>&1` (the sync also imports from PostHog)
 - [ ] **8.1 (Mac):** edit the two paths in `deploy/com.fanout.sync.plist`, then `cp deploy/com.fanout.sync.plist ~/Library/LaunchAgents/ && launchctl load ~/Library/LaunchAgents/com.fanout.sync.plist`
+- [ ] **8.1b Daily email:** fill the `FANOUT_SMTP_*`, `FANOUT_MAIL_FROM` and `FANOUT_DIGEST_TO` lines in `.env` (Google Workspace: `smtp.gmail.com`, port 587, an app password). Preview it with `python3 -m fanout digest --preview digest.html`, then send one with `python3 -m fanout digest`. The schedule above sends it after every sync.
 - [ ] **8.2 Keep the server running** as a service (systemd, launchd or your process manager) so the dashboard is always up.
-- [ ] **8.3 Check it the next morning:** Settings › *Recent runs* shows an `instagram` row and a `metabase` row with status `ok`.
+- [ ] **8.3 Check it the next morning:** Settings › *Recent runs* shows an `instagram` row and a `posthog` row with status `ok`.
 - [ ] **8.4 Check it two days later:** open any reel. Its daily curve appears after the second daily snapshot.
 
 ## Part 9. Compliance

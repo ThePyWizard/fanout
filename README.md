@@ -1,6 +1,6 @@
 # Fanout · Social views & installs tracker
 
-A dashboard that shows daily performance for all of your Instagram channels, built only on Meta's official Instagram Graph API. It covers daily views, reel views, reach, bio link clicks and followers for each channel, plus every reel's daily view curve, and joins them with installs attributed by UTM from Metabase.
+A dashboard that shows daily performance for all of your Instagram channels, built only on Meta's official Instagram Graph API. It covers daily views, reel views, reach, bio link clicks and followers for each channel, plus every reel's daily view curve, and joins them with bio-link visits and installs attributed by UTM in PostHog.
 
 - **[CHECKLIST.md](CHECKLIST.md)**: everything you need to do to go from demo data to your real accounts.
 - **[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)**: the full working model: where every number comes from and how it's calculated.
@@ -38,10 +38,11 @@ python3 -m fanout sync        # first run backfills ~88 days of account insights
 ```
 Schedule the sync to run daily. Reel-level daily views come from day-over-day snapshots, so they build up from the first sync. See `deploy/com.fanout.sync.plist` (macOS) or the cron line in it.
 
-## Installs from Metabase
-1. Create a saved question that returns one row per day and UTM value: `date, utm_source, installs` (optionally clicks and revenue).
-2. In `.env`, set `METABASE_URL`, `METABASE_API_KEY` (Admin › Authentication › API keys, scoped to a read-only group) and `METABASE_CARD_ID`, and set the column names if yours differ.
-3. Run `python3 -m fanout import-metabase`, or click the import button in Settings.
+## Bio-link visits and installs from PostHog
+1. Tag every bio link with `utm_source=instagram&utm_content=link_in_bio&utm_campaign=<channel>`.
+2. In each PostHog project, save the query in [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#6-bio-link-visits-and-installs-from-posthog) as an endpoint named `instagram_bio_link_daily`. It returns `date, utm_campaign, bio_visits, store_clicks, installs`.
+3. In `.env`, set `POSTHOG_API_KEY` (a personal API key with only the `endpoint:read` scope) and `POSTHOG_PROJECTS`.
+4. `python3 -m fanout sync` pulls it after the channels, or run `python3 -m fanout import-posthog`, or click **Import from PostHog** in Settings.
 
 UTM values are matched to channels by each channel's **UTM key** (default: its username, editable in Settings). Values that match no channel are listed in Settings for you to assign. A CSV import also works: `python3 -m fanout import-installs file.csv`.
 
@@ -49,17 +50,19 @@ UTM values are matched to channels by each channel's **UTM key** (default: its u
 Organic reels have no CPM from Meta. Enter what each channel costs you in Settings, or bulk-load it with `python3 -m fanout import-costs costs.csv` (columns `username, amount, start, end, note`). The amount is spread evenly over the dates.
 
 ## What's in the dashboard
-- **Overview**: totals with change versus the previous period; daily views (reel-posting days marked) next to daily installs; a heatmap of channels × days for spotting which days each channel improved (shaded against the channel's own range, or one shared scale); and a sortable leaderboard (views, Δ, sparkline, reels posted, views per reel, installs, installs per 1K views, CPM, CPI, top reel).
+- **Overview**: totals with change versus the previous period (including attributed downloads, bio-link visits, store clicks, average views per post and the number of high performers); daily views (reel-posting days marked) next to daily downloads; a **High performers** strip of reels posted in the period with at least 2× their channel's usual views; a heatmap of channels × days for spotting which days each channel improved (shaded against the channel's own range, or one shared scale); and a sortable leaderboard (views, Δ, sparkline, reels posted, views per reel, average views per post, bio visits, downloads, downloads per 1K views, CPM, CPI, top reel).
 - **Channel**: daily views and reel views, installs, bio link clicks, and every reel with lifetime stats and the views it gained in the selected period. Click a reel to see its daily curve.
 - **Reels**: every reel across all channels, sortable by lifetime views, day-1 views, watch time, shares, saves and engagement.
 - **Settings**: connections, token expiry, UTM mapping, sync and import buttons, spend, a run log, and per-account data deletion.
+- **Daily email**: `python3 -m fanout digest` emails the latest settled day per channel (views, downloads, bio visits, reels, average views per post) and the week's high performers. Set the `FANOUT_SMTP_*` lines in `.env`; preview with `--preview out.html`.
 
 ## Layout
 ```
 fanout/
   meta_api.py   Graph API client (Instagram + Facebook Login, OAuth, token refresh)
   sync.py       daily sync: account insights per day, reel list, reel snapshots
-  metabase.py   installs import (Metabase card API or CSV)
+  posthog.py    bio-link visits / store clicks / installs from a PostHog endpoint
+  attribution.py  maps UTM rows to channels (PostHog or CSV)
   analytics.py  queries behind the dashboard, snapshot → daily-gain logic
   server.py     JSON API, OAuth callback, static files (stdlib http.server)
   web/          dashboard (vanilla JS + SVG charts), privacy and data-deletion pages

@@ -11,7 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from zoneinfo import ZoneInfo
 
-from . import config, db, meta_api
+from . import config, db, meta_api, tokens
 from .meta_api import GraphError
 
 TZ = ZoneInfo(config.REPORT_TZ)
@@ -114,14 +114,15 @@ def refresh_tokens(conn: sqlite3.Connection) -> list[str]:
     """Instagram Login tokens last 60 days; refresh any that expire within 20 days."""
     notes = []
     soon = int(time.time()) + 20 * 86400
-    rows = conn.execute("SELECT id, username, access_token, token_expires_at FROM accounts "
-                        "WHERE api_host = 'instagram' AND is_demo = 0 AND access_token IS NOT NULL "
-                        "AND token_expires_at IS NOT NULL AND token_expires_at < ?", (soon,)).fetchall()
+    held = tokens.held_here(conn)
+    rows = [r for r in conn.execute("SELECT id, username, token_expires_at FROM accounts "
+                                    "WHERE api_host = 'instagram' AND is_demo = 0 AND has_token = 1 "
+                                    "AND token_expires_at IS NOT NULL AND token_expires_at < ?", (soon,)).fetchall()
+            if r["id"] in held]
     for r in rows:
         try:
-            res = meta_api.instagram_refresh(r["access_token"])
-            conn.execute("UPDATE accounts SET access_token = ?, token_expires_at = ? WHERE id = ?",
-                         (res["access_token"], int(time.time()) + res["expires_in"], r["id"]))
+            res = meta_api.instagram_refresh(tokens.get(conn, r["id"]))
+            tokens.put(conn, r["id"], res["access_token"], int(time.time()) + res["expires_in"])
             notes.append(f"refreshed token for @{r['username']}")
         except GraphError as e:
             notes.append(f"token refresh failed for @{r['username']}: {e}")
@@ -131,8 +132,11 @@ def refresh_tokens(conn: sqlite3.Connection) -> list[str]:
 
 def sync_account(account_id: str, full: bool = False) -> dict:
     conn = db.connect()
+    # Autocommit: each write is saved at once, so no write lock is held while waiting on Meta's API.
+    # Channels sync in parallel threads; a lock held across slow API calls made the others time out.
+    conn.isolation_level = None
     acc = conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
-    client = meta_api.Client(acc["access_token"], acc["api_host"])
+    client = meta_api.Client(tokens.get(conn, account_id), acc["api_host"])
     host = acc["api_host"]
     today = today_local()
     stats = {"username": acc["username"], "days": 0, "reels_seen": 0, "snapshots": 0}
@@ -237,8 +241,12 @@ def sync_account(account_id: str, full: bool = False) -> dict:
                     raise
                 continue  # e.g. media removed; keep going
             conn.execute("""
-                INSERT OR REPLACE INTO reel_snapshots(reel_id, snap_date, views, reach, likes, comments, saved, shares,
+                INSERT INTO reel_snapshots(reel_id, snap_date, views, reach, likes, comments, saved, shares,
                     total_interactions, avg_watch_time_ms, total_watch_time_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(reel_id, snap_date) DO UPDATE SET views=excluded.views, reach=excluded.reach,
+                    likes=excluded.likes, comments=excluded.comments, saved=excluded.saved, shares=excluded.shares,
+                    total_interactions=excluded.total_interactions, avg_watch_time_ms=excluded.avg_watch_time_ms,
+                    total_watch_time_ms=excluded.total_watch_time_ms
             """, (r["id"], snap_date, ins.get("views"), ins.get("reach"), ins.get("likes"), ins.get("comments"),
                   ins.get("saved"), ins.get("shares"), ins.get("total_interactions"),
                   ins.get("ig_reels_avg_watch_time"), ins.get("ig_reels_video_view_total_time")))
@@ -265,19 +273,20 @@ def run(full: bool = False, only: str | None = None, workers: int = 4, log=print
     """Sync active channels. A channel already synced this report day is skipped unless force=True."""
     conn = db.connect()
     started = now_iso()
-    cur = conn.execute("INSERT INTO sync_log(started_at, kind, status) VALUES (?, 'instagram', 'running')", (started,))
-    log_id = cur.lastrowid
+    log_id = conn.execute("INSERT INTO sync_log(started_at, kind, status) VALUES (?, 'instagram', 'running') RETURNING id",
+                          (started,)).fetchone()[0]
     conn.commit()
     notes = refresh_tokens(conn)
     for n in notes:
         log(n)
     q = ("SELECT id, username, last_synced_at FROM accounts "
-         "WHERE active = 1 AND is_demo = 0 AND access_token IS NOT NULL")
+         "WHERE active = 1 AND is_demo = 0 AND has_token = 1")
     args: tuple = ()
     if only:
         q += " AND (username = ? OR id = ?)"
         args = (only.lstrip("@"), only)
-    accounts = conn.execute(q, args).fetchall()
+    held = tokens.held_here(conn)   # with Postgres, only the machine holding the tokens can sync
+    accounts = [a for a in conn.execute(q, args).fetchall() if a["id"] in held]
     skipped = [] if force else [a for a in accounts if synced_today(a["last_synced_at"])]
     for a in skipped:
         log(f"@{a['username']}: already synced today, skipped (next sync after {next_sync_at()} UTC)")
@@ -302,4 +311,13 @@ def run(full: bool = False, only: str | None = None, workers: int = 4, log=print
                  (now_iso(), status, detail, calls, log_id))
     conn.commit()
     conn.close()
-    return {"status": status, "accounts": len(results), "errors": len(errors), "skipped": len(skipped), "api_calls": calls}
+    out = {"status": status, "accounts": len(results), "errors": len(errors), "skipped": len(skipped), "api_calls": calls}
+    # a full run (not a single channel) also refreshes bio-link visits and installs from PostHog
+    from . import posthog
+    if not only and posthog.enabled():
+        try:
+            out["posthog"] = posthog.import_posthog(log=log)
+        except Exception as e:
+            log(f"PostHog import failed: {e}")
+            out["posthog"] = {"error": str(e)}
+    return out

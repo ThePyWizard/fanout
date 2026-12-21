@@ -30,20 +30,7 @@
   --font-body: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
   font-family: var(--font-body);
 }
-@media (prefers-color-scheme: dark) {
-  :root:where(:not([data-theme="light"])) {
-    color-scheme: dark;
-    --accent-ink: #A9A4FF; --accent-soft: rgba(124, 116, 255, 0.16);
-    --page: #0B0F26; --surface-1: #161C3F; --surface-2: #1F2650;
-    --text-primary: #FFFFFF; --text-secondary: #B7BBD6; --grid: #262D57; --axis: #3A4270;
-    --border: rgba(255, 255, 255, 0.08); --shadow: none;
-    --series-1: #7C74FF; --series-2: #F26A3C; --series-3: #22B88F;
-    --up: #4FD1A5; --down: #FF7A6B;
-    --seq-0: #1C2248;
-    --seq-1: #2A2780; --seq-2: #352DB0; --seq-3: #4338FF; --seq-4: #6A61FF; --seq-5: #8F88FF; --seq-6: #B4AFFF; --seq-7: #DAD7FF;
-    --hover: rgba(169, 164, 255, 0.07);
-  }
-}
+/* Light is the default; dark applies only when chosen with the theme switch (data-theme="dark"). */
 :root[data-theme="dark"] {
   color-scheme: dark;
   --accent-ink: #A9A4FF; --accent-soft: rgba(124, 116, 255, 0.16);
@@ -224,7 +211,6 @@ pre.log { background: var(--surface-2); border-radius: 10px; padding: 12px; max-
 .howto ol { padding-left: 18px; margin: 8px 0; }
 .howto li { margin: 5px 0; }
 code { background: var(--surface-2); padding: 1px 6px; border-radius: 6px; font-size: 12.5px; }
-@media (prefers-color-scheme: dark) { :root:where(:not([data-theme="light"])) .kpi.hero { background: var(--accent); } }
 
 /* app switcher (top bar) */
 .app-pick { display: flex; align-items: center; gap: 8px; margin-left: auto; }
@@ -352,7 +338,6 @@ code { background: var(--surface-2); padding: 1px 6px; border-radius: 6px; font-
 .kpi.hero .label { color: var(--accent-ink); font-weight: 600; }
 .kpi.hero .sub, .kpi.hero .hint { color: var(--text-secondary); }
 .kpi.hero .delta.up { color: var(--up); } .kpi.hero .delta.down { color: var(--down); } .kpi.hero .delta.flat { color: var(--text-secondary); }
-@media (prefers-color-scheme: dark) { :root:where(:not([data-theme="light"])) .card.kpi.hero { background: var(--surface-1); } }
 
 /* narrow screens: the sidebar becomes a top strip */
 @media (max-width: 900px) {
@@ -407,3 +392,34 @@ code { background: var(--surface-2); padding: 1px 6px; border-radius: 6px; font-
 .btn.sync-btn.done:disabled { opacity: 1; color: var(--up); background: transparent; border-color: var(--border); cursor: default; }
 .btn.sync-btn .tick { margin-right: 6px; }
 .row-actions { white-space: nowrap; }
+
+/* ---- sign-in page ---- */
+.login-page { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; font-family: var(--font-body); padding: 24px 16px; }
+.login-wrap { width: 100%; max-width: 380px; display: flex; flex-direction: column; align-items: center; gap: 22px; }
+.login-brand { display: flex; align-items: center; gap: 12px; color: var(--text-primary); }
+.login-brand .wordmark { font-size: 30px; }
+.login-card { width: 100%; padding: 28px 28px 24px; display: flex; flex-direction: column; gap: 14px; }
+.login-card h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+.login-sub { margin: -8px 0 4px; color: var(--text-secondary); }
+.login-field { display: flex; flex-direction: column; gap: 6px; font-weight: 600; font-size: 13px; }
+.pw-wrap { position: relative; display: block; }
+.pw-wrap input { width: 100%; min-height: 44px; padding: 10px 64px 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-1); font-weight: 400; font-size: 15px; }
+.pw-wrap input:focus { border-color: var(--accent); }
+.pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--accent-ink); font-weight: 600; font-size: 13px; padding: 6px 8px; border-radius: 7px; cursor: pointer; }
+.pw-toggle:hover { background: var(--hover); }
+.login-submit { width: 100%; min-height: 44px; font-size: 15px; }
+.login-submit:disabled, .pw-wrap input:disabled { opacity: .55; cursor: not-allowed; }
+.login-help { margin: 2px 0 0; color: var(--text-secondary); font-size: 12.5px; }
+.login-error { margin: 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--down); color: var(--down); background: color-mix(in srgb, var(--down) 7%, transparent); font-weight: 500; }
+.login-foot { margin: 0; color: var(--text-secondary); font-size: 12.5px; }
+.login-foot a { color: var(--text-secondary); }
+:root[data-theme="dark"] .login-brand .mark rect:first-child { fill: var(--accent); }
+
+/* sign out, in the sidebar foot */
+.sign-out { border: 0; background: transparent; color: var(--text-secondary); font-weight: 500; font-size: 13px; padding: 6px 8px; border-radius: 8px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+.sign-out:hover { color: var(--text-primary); background: var(--hover); }
+.sign-out svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.shell.collapsed .sign-out .tab-label { display: none; }
+.side-foot.has-auth .side-note { display: none; }
+.shell.collapsed .side-foot { flex-direction: column; gap: 4px; }
+@media (max-width: 900px) { .sign-out .tab-label { display: none; } .shell.collapsed .side-foot { flex-direction: row; } }

@@ -1,4 +1,4 @@
-"""Offline tests: the sync and import paths against canned Graph API / Metabase responses."""
+"""Offline tests: the sync and import paths against canned Graph API / PostHog responses."""
 import json
 import os
 import sys
@@ -6,11 +6,10 @@ import tempfile
 import unittest
 import urllib.parse
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ["FANOUT_DB_PATH"] = os.path.join(tempfile.mkdtemp(), "t.db")
-os.environ["FANOUT_ACCOUNT_BACKFILL_DAYS"] = "5"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _env  # noqa: E402,F401  (test settings, before fanout is imported)
 
-from fanout import analytics, db, meta_api, metabase, sync  # noqa: E402
+from fanout import analytics, config, db, digest, meta_api, posthog, sync, tokens  # noqa: E402
 
 CALLS = []
 
@@ -56,7 +55,8 @@ class SyncTest(unittest.TestCase):
     def test_sync_and_import(self):
         meta_api._request = fake_request
         conn = db.connect()
-        conn.execute("INSERT INTO accounts(id, username, api_host, access_token) VALUES ('123','acct','instagram','tok')")
+        conn.execute("INSERT INTO accounts(id, username, api_host) VALUES ('123','acct','instagram')")
+        tokens.put(conn, "123", "tok", None)
         conn.commit()
         res = sync.run(log=lambda m: None)
         self.assertEqual(res["errors"], 0, res)
@@ -76,17 +76,62 @@ class SyncTest(unittest.TestCase):
         sync.run(log=lambda m: None)
         self.assertFalse(any(p == "m1/insights" for p, _ in CALLS))
 
-        # metabase rows -> installs, unknown values parked
-        out = metabase.ingest([
-            {"date": "2026-12-12", "utm_source": "ACCT", "installs": "40"},
-            {"date": "2026-12-12T00:00:00Z", "utm_source": "acct", "installs": 2},
-            {"date": "2026-12-12", "utm_source": "unknown_page", "installs": 9},
-        ], date_col="date", key_col="utm_source", installs_col="installs")
+        # PostHog endpoint rows -> visits, store clicks, installs; two projects add up; unknown values parked
+        pages = {
+            "1": {"columns": ["date", "utm_campaign", "bio_visits", "store_clicks", "installs"],
+                  "results": [["2026-12-12", "ACCT", 30, 10, 40], ["2026-12-12", "unknown_page", 5, 1, 9]]},
+            "2": {"columns": ["date", "utm_campaign", "bio_visits", "store_clicks", "installs"],
+                  "results": [["2026-12-12", "acct/", 3, 1, 2]]},
+        }
+        seen = []
+
+        def fake_post(url, body):
+            seen.append(url)
+            return pages[url.split("/projects/")[1].split("/")[0]]
+        orig = (posthog._post, config.POSTHOG_API_KEY, config.POSTHOG_PROJECTS)
+        posthog._post, config.POSTHOG_API_KEY, config.POSTHOG_PROJECTS = fake_post, "k", "1:2,2"
+        try:
+            out = posthog.import_posthog(log=lambda m: None)
+        finally:
+            posthog._post, config.POSTHOG_API_KEY, config.POSTHOG_PROJECTS = orig
+        self.assertTrue(seen[0].endswith("/api/projects/1/endpoints/instagram_bio_link_daily/run?version=2"))
         self.assertEqual(out["channel_days"], 1)
-        self.assertEqual(conn.execute("SELECT installs FROM installs_daily").fetchone()[0], 42)
+        row = conn.execute("SELECT installs, clicks, store_clicks FROM installs_daily").fetchone()
+        self.assertEqual(tuple(row), (42, 33, 11))
         self.assertEqual(conn.execute("SELECT utm_value FROM installs_unmapped").fetchone()[0], "unknown_page")
+        self.assertEqual(conn.execute("SELECT status FROM sync_log WHERE kind = 'posthog'").fetchone()[0], "ok")
+        ch = analytics.channel(conn, "123", 30)
+        if "2026-12-12" in ch["dates"]:
+            self.assertEqual(ch["daily"]["store_clicks"][ch["dates"].index("2026-12-12")], 11)
 
         self.assertIsNotNone(analytics.overview(conn, 7, False)["channels"])
+
+    def test_high_performers_and_digest(self):
+        conn = db.connect()
+        conn.execute("INSERT INTO accounts(id, username, active, is_demo) VALUES ('hp', 'hpchan', 1, 0) ON CONFLICT DO NOTHING")
+        end = analytics.date_range(1)[0]
+        day = __import__("datetime").date.fromisoformat(end)
+        views = [1000, 1200, 900, 1100, 1000, 1050, 30000]   # six ordinary reels, then one hit
+        for i, v in enumerate(views):
+            posted = (day - __import__("datetime").timedelta(days=60 - i * 9 if i < 6 else 1)).isoformat()
+            rid = f"hp{i}"
+            conn.execute("INSERT INTO reels(id, account_id, posted_at, posted_date) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+                         (rid, "hp", posted + "T12:00:00+0000", posted))
+            conn.execute("INSERT INTO reel_snapshots(reel_id, snap_date, views) VALUES (?,?,?) ON CONFLICT DO NOTHING",
+                         (rid, end, v))
+        conn.commit()
+        window = analytics.date_range(7)
+        hp = analytics.high_performers(conn, ["hp"], window)
+        self.assertEqual([h["id"] for h in hp], ["hp6"])
+        self.assertEqual(hp[0]["usual_views"], 1025)
+        stats = analytics.post_stats(conn, ["hp"], analytics.date_range(90))
+        self.assertEqual(stats["hp"]["posts"], 7)
+        mail = digest.build(conn)
+        self.assertIn("@hpchan", mail["html"])
+        self.assertIn("High performers", mail["html"])
+        self.assertTrue(mail["subject"].startswith("Fanout · "))
+        db.forget_account(conn, "hp")   # leave the shared test database as other tests expect it
+        conn.close()
 
     def test_reel_daily_views(self):
         snaps = [{"snap_date": "2026-12-02", "views": 100}, {"snap_date": "2026-12-03", "views": 160},
@@ -107,7 +152,7 @@ if __name__ == "__main__":
 class AppGroupingTest(unittest.TestCase):
     def test_overview_filters_by_app(self):
         conn = db.connect()
-        app_id = conn.execute("INSERT INTO apps(name) VALUES ('Planner')").lastrowid
+        app_id = conn.execute("INSERT INTO apps(name) VALUES ('Planner') RETURNING id").fetchone()[0]
         for acc, app in (("g1", app_id), ("g2", app_id), ("g3", None)):
             conn.execute("INSERT INTO accounts(id, username, app_id) VALUES (?, ?, ?)", (acc, acc, app))
         conn.commit()
@@ -192,8 +237,10 @@ class OncePerDayTest(unittest.TestCase):
         self.assertGreater(sync.next_sync_at(), sync.now_iso())
 
         conn = db.connect()
-        conn.execute("INSERT OR REPLACE INTO accounts(id, username, api_host, access_token, active, is_demo, last_synced_at) "
-                     "VALUES ('daily1', 'daily1', 'instagram', 'tok', 1, 0, ?)", (sync.now_iso(),))
+        conn.execute("INSERT INTO accounts(id, username, api_host, active, is_demo, last_synced_at) "
+                     "VALUES ('daily1', 'daily1', 'instagram', 1, 0, ?) ON CONFLICT(id) DO UPDATE SET "
+                     "last_synced_at = excluded.last_synced_at", (sync.now_iso(),))
+        tokens.put(conn, "daily1", "tok", None)
         conn.commit()
         orig = meta_api._request
 

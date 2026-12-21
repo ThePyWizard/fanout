@@ -1,8 +1,7 @@
 """HTTP server: JSON API, OAuth connect flow, and the static dashboard."""
 from __future__ import annotations
 
-import base64
-import hmac
+import html
 import json
 import mimetypes
 import secrets
@@ -13,7 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import analytics, config, costs, db, meta_api, metabase, sync
+from . import analytics, auth, config, costs, db, meta_api, posthog, sync, tokens
 
 WEB = Path(__file__).resolve().parent / "web"
 _oauth_states: dict[str, float] = {}
@@ -47,24 +46,112 @@ class Handler(BaseHTTPRequestHandler):
         print(f"{self.command} {self.path.split('?')[0]} {args[1] if len(args) > 1 else ''}")
 
     # ---- helpers -------------------------------------------------------
+    # Reachable without signing in: the sign-in page and what it needs, plus Meta's required pages.
+    PUBLIC = {"/login", "/privacy", "/data-deletion", "/styles.css", "/mark.svg"}
+
+    def _cookie(self, name: str) -> str | None:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return None
+
+    def _client(self) -> str:
+        # Fanout listens on 127.0.0.1 behind the tunnel, so the tunnel's header names the real client.
+        return self.headers.get("CF-Connecting-IP") or self.client_address[0]
+
+    def _https(self) -> bool:
+        return self.headers.get("X-Forwarded-Proto") == "https" or config.PUBLIC_URL.startswith("https://")
+
+    def _same_origin(self) -> bool:
+        """Refuse cross-site POSTs (CSRF). Browsers send Origin on every POST."""
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True  # not a browser form/fetch (curl, scripts); the session cookie still applies
+        host = self.headers.get("Host", "")
+        allowed = {f"http://{host}", f"https://{host}", config.PUBLIC_URL}
+        return origin.rstrip("/") in allowed
+
+    def _signed_in(self) -> bool:
+        if not auth.enabled():
+            return True
+        conn = db.connect()
+        try:
+            return auth.valid(conn, self._cookie(auth.COOKIE))
+        finally:
+            conn.close()
+
     def _authorized(self) -> bool:
-        if not config.DASHBOARD_PASSWORD:
-            return True
         path = urllib.parse.urlparse(self.path).path
-        if path in ("/privacy", "/data-deletion"):  # must be publicly reachable for Meta
+        if path in self.PUBLIC or self._signed_in():
             return True
-        hdr = self.headers.get("Authorization", "")
-        if hdr.startswith("Basic "):
-            try:
-                _, _, pw = base64.b64decode(hdr[6:]).decode().partition(":")
-                if hmac.compare_digest(pw, config.DASHBOARD_PASSWORD):
-                    return True
-            except Exception:
-                pass
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="Fanout"')
-        self.end_headers()
+        if path.startswith("/api/") or self.command != "GET":
+            self._json({"error": "Signed out. Sign in again.", "login": True}, 401)
+        else:
+            nxt = self.path if self.path != "/" else ""
+            self._redirect("/login" + ("?next=" + urllib.parse.quote(nxt, safe="") if nxt else ""), 303)
         return False
+
+    @staticmethod
+    def _safe_next(nxt: str) -> str:
+        nxt = (nxt or "").strip()
+        if not nxt.startswith("/") or nxt.startswith("//") or nxt.startswith("/\\") or any(c in nxt for c in "\r\n"):
+            return "/"
+        return nxt
+
+    def _login_page(self, error: str = "", nxt: str = "/", status: int = 200, disabled: bool = False):
+        page = (WEB / "login.html").read_text()
+        err = f'<p class="login-error" role="alert">{html.escape(error)}</p>' if error else ""
+        page = (page.replace("{{error}}", err).replace("{{next}}", html.escape(self._safe_next(nxt), quote=True))
+                .replace("{{disabled}}", "disabled" if disabled else ""))
+        body = page.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _set_session_cookie(self, token: str, max_age: int):
+        attrs = f"{auth.COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+        self.send_header("Set-Cookie", attrs + ("; Secure" if self._https() else ""))
+
+    def _do_login(self):
+        n = min(int(self.headers.get("Content-Length") or 0), 4096)
+        form = {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode(errors="replace")).items()}
+        nxt = self._safe_next(form.get("next", "/"))
+        if not auth.enabled():
+            return self._redirect(nxt, 303)
+        client = self._client()
+        wait = auth.locked_out(client)
+        if wait:
+            return self._login_page(f"Too many wrong passwords. Try again in {max(1, wait // 60)} min.", nxt, 429)
+        if not auth.check_password(form.get("password", "")):
+            auth.record_failure(client)
+            return self._login_page("That password isn't right. Check it and try again.", nxt, 401)
+        auth.clear_failures(client)
+        conn = db.connect()
+        try:
+            token = auth.create(conn, self.headers.get("User-Agent", ""))
+        finally:
+            conn.close()
+        self.send_response(303)
+        self._set_session_cookie(token, auth.SESSION_DAYS * 86400)
+        self.send_header("Location", nxt)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _do_logout(self):
+        conn = db.connect()
+        try:
+            auth.revoke(conn, self._cookie(auth.COOKIE))
+        finally:
+            conn.close()
+        self.send_response(303)
+        self._set_session_cookie("", 0)
+        self.send_header("Location", "/login")
+        self.end_headers()
 
     def _json(self, obj, status=200):
         body = json.dumps(obj, default=str).encode()
@@ -75,8 +162,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _redirect(self, url):
-        self.send_response(302)
+    def _redirect(self, url, status=302):
+        self.send_response(status)
         self.send_header("Location", url)
         self.end_headers()
 
@@ -107,6 +194,12 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
         path = u.path
         try:
+            if path == "/login":
+                if not auth.enabled() or self._signed_in():
+                    return self._redirect(self._safe_next(q.get("next", "/")), 303)
+                return self._login_page(nxt=q.get("next", "/"))
+            if path == "/api/session":
+                return self._json({"auth": auth.enabled()})
             if path.startswith("/api/"):
                 return self._api_get(path, q)
             if path == "/connect/instagram":
@@ -128,9 +221,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": str(e)}, 500)
 
     def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if not self._same_origin():
+            return self._json({"error": "Cross-site request refused."}, 403)
+        if path == "/login":
+            return self._do_login()
         if not self._authorized():
             return
-        path = urllib.parse.urlparse(self.path).path
+        if path == "/logout":
+            return self._do_logout()
         try:
             return self._api_post(path, self._body())
         except Exception as e:
@@ -144,6 +243,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_get(self, path, q):
         conn = db.connect()
+        try:
+            return self._api_get_with(conn, path, q)
+        finally:
+            conn.close()   # with Postgres every open connection holds a pooler slot
+
+    def _api_get_with(self, conn, path, q):
         days = max(1, min(180, int(q.get("days", 30))))
         app = q.get("app") or None
         if app not in (None, "all", "none") and not str(app).isdigit():
@@ -172,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
                 "unmapped": [dict(r) for r in conn.execute("SELECT * FROM installs_unmapped ORDER BY installs DESC")],
                 "log": [dict(r) for r in conn.execute("SELECT * FROM sync_log ORDER BY id DESC LIMIT 15")],
                 "config": {"instagram_login": bool(config.IG_APP_ID and config.IG_APP_SECRET),
-                           "metabase": bool(config.METABASE_URL and config.METABASE_API_KEY and config.METABASE_CARD_ID),
+                           "posthog": posthog.enabled(),
                            "graph_version": config.GRAPH_VERSION, "redirect_uri": config.IG_REDIRECT_URI,
                            "login_mode": config.LOGIN_MODE,
                            "report_tz": config.REPORT_TZ},
@@ -185,16 +290,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_post(self, path, body):
         conn = db.connect()
+        try:
+            return self._api_post_with(conn, path, body)
+        finally:
+            conn.close()
+
+    def _api_post_with(self, conn, path, body):
         if path == "/api/sync":
             ok = _start_job("sync", lambda log: sync.run(full=bool(body.get("full")), log=log))
             return self._json({"started": ok})
-        if path == "/api/import/metabase":
-            ok = _start_job("metabase", lambda log: metabase.import_metabase())
+        if path == "/api/import/posthog":
+            ok = _start_job("posthog", lambda log: posthog.import_posthog(log=log))
             return self._json({"started": ok})
         if path.startswith("/api/accounts/") and path.endswith("/sync"):
-            acc = conn.execute("SELECT id, username, is_demo, active, access_token, last_synced_at FROM accounts WHERE id = ?",
+            acc = conn.execute("SELECT id, username, is_demo, active, has_token, last_synced_at FROM accounts WHERE id = ?",
                                (urllib.parse.unquote(path.split("/")[3]),)).fetchone()
-            if not acc or acc["is_demo"] or not acc["access_token"]:
+            if not acc or acc["is_demo"] or not acc["has_token"]:
                 return self._json({"error": "This channel can't be synced (demo or not connected)."}, 400)
             if not acc["active"]:
                 return self._json({"error": f"@{acc['username']} is paused. Resume it first."}, 409)
@@ -220,9 +331,10 @@ class Handler(BaseHTTPRequestHandler):
             name = (body.get("name") or "").strip()[:80]
             if not name:
                 return self._json({"error": "Give the app a name."}, 400)
-            cur = conn.execute("INSERT INTO apps(name, is_demo, created_at) VALUES (?, 0, datetime('now'))", (name,))
+            new_id = conn.execute("INSERT INTO apps(name, is_demo, created_at) VALUES (?, 0, ?) RETURNING id",
+                                  (name, db.now_text())).fetchone()[0]
             conn.commit()
-            return self._json({"ok": True, "id": cur.lastrowid})
+            return self._json({"ok": True, "id": new_id})
         if path.startswith("/api/apps/") and path.endswith("/update"):
             name = (body.get("name") or "").strip()[:80]
             if not name:
@@ -245,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/unmapped/assign":
             conn.execute("UPDATE accounts SET utm_key = ? WHERE id = ?", (body["utm_value"], body["account_id"]))
             conn.commit()
-            return self._json({"ok": True, "note": "Re-run the Metabase import to pull these installs in."})
+            return self._json({"ok": True, "note": "Re-run the PostHog import to pull these installs in."})
         if path == "/api/demo":
             from . import demo
             demo.clear() if body.get("clear") else demo.seed()
@@ -268,15 +380,16 @@ class Handler(BaseHTTPRequestHandler):
         conn = db.connect()
         conn.execute("""
             INSERT INTO accounts(id, username, name, profile_picture_url, followers_count, media_count, api_host,
-                                 access_token, token_expires_at, connected_at)
-            VALUES (?,?,?,?,?,?,'instagram',?,?,datetime('now'))
+                                 connected_at)
+            VALUES (?,?,?,?,?,?,'instagram',?)
             ON CONFLICT(id) DO UPDATE SET username=excluded.username, name=excluded.name,
               profile_picture_url=excluded.profile_picture_url, followers_count=excluded.followers_count,
-              media_count=excluded.media_count, api_host='instagram', access_token=excluded.access_token,
-              token_expires_at=excluded.token_expires_at, active=1, last_error=NULL
+              media_count=excluded.media_count, api_host='instagram', active=1, last_error=NULL
         """, (ig_id, me.get("username", ig_id), me.get("name"), me.get("profile_picture_url"), me.get("followers_count"),
-              me.get("media_count"), tok["access_token"], int(time.time()) + tok["expires_in"]))
+              me.get("media_count"), db.now_text()))
+        tokens.put(conn, ig_id, tok["access_token"], int(time.time()) + tok["expires_in"])
         conn.commit()
+        conn.close()
         return self._redirect("/#/settings?ok=" + urllib.parse.quote(f"Connected @{me.get('username')}"))
 
 
@@ -294,21 +407,23 @@ class Handler(BaseHTTPRequestHandler):
         for me in accounts:
             conn.execute("""
                 INSERT INTO accounts(id, username, name, profile_picture_url, followers_count, media_count, api_host,
-                                     access_token, token_expires_at, connected_at)
-                VALUES (?,?,?,?,?,?,'facebook',?,?,datetime('now'))
+                                     connected_at)
+                VALUES (?,?,?,?,?,?,'facebook',?)
                 ON CONFLICT(id) DO UPDATE SET username=excluded.username, name=excluded.name,
                   profile_picture_url=excluded.profile_picture_url, followers_count=excluded.followers_count,
-                  media_count=excluded.media_count, api_host='facebook', access_token=excluded.access_token,
-                  token_expires_at=excluded.token_expires_at, active=1, last_error=NULL
+                  media_count=excluded.media_count, api_host='facebook', active=1, last_error=NULL
             """, (str(me["id"]), me.get("username", me["id"]), me.get("name"), me.get("profile_picture_url"),
-                  me.get("followers_count"), me.get("media_count"), tok["access_token"], expires))
+                  me.get("followers_count"), me.get("media_count"), db.now_text()))
+            tokens.put(conn, str(me["id"]), tok["access_token"], expires)
         conn.commit()
+        conn.close()
         names = ", ".join("@" + (m.get("username") or str(m["id"])) for m in accounts)
         return self._redirect("/#/settings?ok=" + urllib.parse.quote(f"Connected {names}"))
 
 
 def serve():
-    db.connect()
+    db.connect().close()   # create the tables up front
     httpd = ThreadingHTTPServer((config.HOST, config.PORT), Handler)
-    print(f"Fanout on http://{config.HOST}:{config.PORT}  (public URL {config.PUBLIC_URL})")
+    store = f"Postgres, schema {config.DB_SCHEMA}" if db.POSTGRES else f"SQLite {config.DB_PATH.name}"
+    print(f"Fanout on http://{config.HOST}:{config.PORT}  (public URL {config.PUBLIC_URL}; data: {store})")
     httpd.serve_forever()

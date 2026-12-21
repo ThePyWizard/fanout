@@ -28,6 +28,7 @@ def clear() -> None:
     conn.execute("DELETE FROM accounts WHERE is_demo = 1")
     conn.execute("DELETE FROM apps WHERE is_demo = 1")
     conn.commit()
+    conn.close()
 
 
 def seed(n_accounts: int = 30, days: int = 120, seed_value: int = 7) -> None:
@@ -36,8 +37,8 @@ def seed(n_accounts: int = 30, days: int = 120, seed_value: int = 7) -> None:
     conn = db.connect()
     today = today_local()
     start = today - dt.timedelta(days=days)
-    app_ids = [conn.execute("INSERT INTO apps(name, is_demo, created_at) VALUES (?, 1, datetime('now'))", (name,)).lastrowid
-               for name in DEMO_APPS]
+    app_ids = [conn.execute("INSERT INTO apps(name, is_demo, created_at) VALUES (?, 1, ?) RETURNING id",
+                            (name, db.now_text())).fetchone()[0] for name in DEMO_APPS]
     for k in range(n_accounts):
         acc_id = f"demo_{k:02d}"
         username = f"{THEMES[k % len(THEMES)]}.demo"
@@ -108,3 +109,4 @@ def seed(n_accounts: int = 30, days: int = 120, seed_value: int = 7) -> None:
                              (acc_id, (start + dt.timedelta(days=i)).isoformat(), monthly / 30,
                               "simulated monthly content cost"))
     conn.commit()
+    conn.close()

@@ -65,12 +65,12 @@ def apps(conn, demo_mode: bool) -> dict:
     rows = conn.execute("""
         SELECT p.id, p.name, COUNT(a.id) AS channels
         FROM apps p LEFT JOIN accounts a ON a.app_id = p.id AND a.active = 1 AND a.is_demo = p.is_demo
-        WHERE p.is_demo = ? GROUP BY p.id ORDER BY p.name COLLATE NOCASE
+        WHERE p.is_demo = ? GROUP BY p.id, p.name ORDER BY lower(p.name)
     """, (1 if demo_mode else 0,)).fetchall()
     unassigned = conn.execute("SELECT COUNT(*) FROM accounts WHERE active = 1 AND is_demo = ? AND app_id IS NULL",
                               (1 if demo_mode else 0,)).fetchone()[0]
     chans = conn.execute("SELECT id, username, app_id FROM accounts WHERE active = 1 AND is_demo = ? "
-                         "ORDER BY username COLLATE NOCASE", (1 if demo_mode else 0,)).fetchall()
+                         "ORDER BY lower(username)", (1 if demo_mode else 0,)).fetchall()
     return {"apps": [dict(r) for r in rows], "unassigned": unassigned, "demo": demo_mode,
             "channel_list": [dict(c) for c in chans]}
 
@@ -88,6 +88,17 @@ def has_real_accounts(conn) -> bool:
 TOP_REELS = 8
 
 
+def _snapshots_for(conn, reel_ids: list[str]) -> dict[str, list]:
+    """Every snapshot of these reels in one query (in chunks), oldest first, keyed by reel id."""
+    out = defaultdict(list)
+    for i in range(0, len(reel_ids), 500):
+        chunk = reel_ids[i:i + 500]
+        for s in conn.execute(f"SELECT * FROM reel_snapshots WHERE reel_id IN ({','.join('?' * len(chunk))}) "
+                              "ORDER BY reel_id, snap_date", chunk):
+            out[s["reel_id"]].append(s)
+    return out
+
+
 def top_reels(conn: sqlite3.Connection, ids: list[str], window: list[str], n: int = TOP_REELS) -> list[dict]:
     """The reels that gained the most views inside `window`, wherever they were posted, best first."""
     if not ids:
@@ -101,11 +112,7 @@ def top_reels(conn: sqlite3.Connection, ids: list[str], window: list[str], n: in
     """, (*ids, window[0])).fetchall()
     if not rows:
         return []
-    snaps = defaultdict(list)
-    rph = ",".join("?" * len(rows))
-    for s in conn.execute(f"SELECT * FROM reel_snapshots WHERE reel_id IN ({rph}) ORDER BY snap_date",
-                          [r["id"] for r in rows]):
-        snaps[s["reel_id"]].append(s)
+    snaps = _snapshots_for(conn, [r["id"] for r in rows])
     days = set(window)
     out = []
     for r in rows:
@@ -119,8 +126,77 @@ def top_reels(conn: sqlite3.Connection, ids: list[str], window: list[str], n: in
     return out[:n]
 
 
-def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) -> dict:
-    dates = date_range(days * 2)
+# A reel is a "high performer" when its lifetime views reach HIGH_FACTOR x its channel's median
+# (reels from the last BASELINE_DAYS that are at least SETTLED_AGE days old), with at least HIGH_MIN views.
+HIGH_FACTOR = 2.0
+HIGH_MIN = 1000
+BASELINE_DAYS = 90
+SETTLED_AGE = 3
+MIN_BASELINE_REELS = 5
+
+
+def _reels_with_views(conn, ids: list[str], since: str, until: str) -> list[dict]:
+    """Reels posted in [since, until] with their latest lifetime views (None before the first snapshot)."""
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    return [dict(r) for r in conn.execute(f"""
+        SELECT r.id, r.account_id, a.username, a.app_id, r.permalink, r.caption, r.thumbnail_url, r.posted_date,
+               (SELECT views FROM reel_snapshots s WHERE s.reel_id = r.id ORDER BY snap_date DESC LIMIT 1) AS views
+        FROM reels r JOIN accounts a ON a.id = r.account_id
+        WHERE r.account_id IN ({ph}) AND r.posted_date BETWEEN ? AND ?
+    """, (*ids, since, until))]
+
+
+def post_stats(conn, ids: list[str], window: list[str]) -> dict[str, dict]:
+    """Per channel: reels posted in the window and their average lifetime views (as of the latest snapshot)."""
+    out = {i: {"posts": 0, "views": 0, "measured": 0} for i in ids}
+    for r in _reels_with_views(conn, ids, window[0], window[-1]):
+        o = out[r["account_id"]]
+        o["posts"] += 1
+        if r["views"] is not None:
+            o["views"] += r["views"]
+            o["measured"] += 1
+    for o in out.values():
+        o["avg_views"] = round(o["views"] / o["measured"]) if o["measured"] else None
+    return out
+
+
+def _median(xs: list[float]) -> float | None:
+    xs = sorted(xs)
+    if not xs:
+        return None
+    m = len(xs) // 2
+    return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+
+
+def high_performers(conn, ids: list[str], window: list[str], limit: int = 12) -> list[dict]:
+    """Reels posted in the window whose views are well above their own channel's usual."""
+    end = dt.date.fromisoformat(window[-1])
+    base_from = (end - dt.timedelta(days=BASELINE_DAYS)).isoformat()
+    settled_to = (end - dt.timedelta(days=SETTLED_AGE)).isoformat()
+    baseline = defaultdict(list)
+    candidates = []
+    for r in _reels_with_views(conn, ids, min(base_from, window[0]), window[-1]):
+        if r["views"] is None:
+            continue
+        if base_from <= r["posted_date"] <= settled_to:
+            baseline[r["account_id"]].append(r["views"])
+        if r["posted_date"] >= window[0]:
+            candidates.append(r)
+    out = []
+    for r in candidates:
+        b = baseline[r["account_id"]]
+        med = _median(b) if len(b) >= MIN_BASELINE_REELS else None
+        if not med or r["views"] < HIGH_MIN or r["views"] < HIGH_FACTOR * med:
+            continue
+        out.append({**r, "usual_views": round(med), "multiple": round(r["views"] / med, 1)})
+    out.sort(key=lambda x: x["multiple"], reverse=True)
+    return out[:limit]
+
+
+def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None, end: dt.date | None = None) -> dict:
+    dates = date_range(days * 2, end)
     cur_dates, prev_dates = dates[days:], dates[:days]
     idx = {d: i for i, d in enumerate(dates)}
     accts = _accounts(conn, demo_mode, app)
@@ -135,7 +211,8 @@ def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) -> 
         return [0] * n
 
     series = {a: {"views": blank(), "reel_views": blank(), "reach": blank(), "installs": blank(), "posts": blank(),
-                  "follows": blank(), "link_taps": blank(), "cost": [0.0] * n} for a in ids}
+                  "follows": blank(), "link_taps": blank(), "clicks": blank(), "store_clicks": blank(),
+                  "cost": [0.0] * n} for a in ids}
     for r in conn.execute(f"SELECT * FROM account_daily WHERE account_id IN ({ph}) AND date BETWEEN ? AND ?",
                           (*ids, dates[0], dates[-1])):
         i = idx[r["date"]]
@@ -148,7 +225,10 @@ def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) -> 
         s["link_taps"][i] = r["website_clicks"] or 0
     for r in conn.execute(f"SELECT * FROM installs_daily WHERE account_id IN ({ph}) AND date BETWEEN ? AND ?",
                           (*ids, dates[0], dates[-1])):
-        series[r["account_id"]]["installs"][idx[r["date"]]] = r["installs"] or 0
+        sr = series[r["account_id"]]
+        sr["installs"][idx[r["date"]]] = r["installs"] or 0
+        sr["clicks"][idx[r["date"]]] = r["clicks"] or 0
+        sr["store_clicks"][idx[r["date"]]] = r["store_clicks"] or 0
     for r in conn.execute(f"SELECT account_id, date, SUM(amount) amt FROM costs WHERE account_id IN ({ph}) "
                           f"AND date BETWEEN ? AND ? GROUP BY account_id, date", (*ids, dates[0], dates[-1])):
         series[r["account_id"]]["cost"][idx[r["date"]]] = r["amt"] or 0
@@ -169,6 +249,7 @@ def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) -> 
         if r["account_id"] not in top or (r["views"] or 0) > (top[r["account_id"]]["views"] or 0):
             top[r["account_id"]] = dict(r)
 
+    stats = post_stats(conn, ids, cur_dates)
     channels = []
     for a in accts:
         s = series[a["id"]]
@@ -179,13 +260,20 @@ def overview(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) -> 
             "cur": {k: v[days:] for k, v in s.items()},
             "prev_totals": {k: sum(v[:days]) for k, v in s.items()},
             "top_reel": top.get(a["id"]),
+            "avg_views_per_post": stats[a["id"]]["avg_views"],
+            "posts_measured": stats[a["id"]]["measured"],
+            "post_views": stats[a["id"]]["views"],
         })
     has_installs = conn.execute(f"SELECT 1 FROM installs_daily WHERE account_id IN ({ph}) LIMIT 1", ids).fetchone()
     has_costs = conn.execute(f"SELECT 1 FROM costs WHERE account_id IN ({ph}) LIMIT 1", ids).fetchone()
     return {"dates": cur_dates, "prev_dates": prev_dates, "channels": channels, "demo": demo_mode,
             "has_installs": bool(has_installs), "has_costs": bool(has_costs),
             "report_tz": config.REPORT_TZ, "settle_days": SETTLE_DAYS, "app": app or "all",
-            "top_reels": top_reels(conn, ids, cur_dates), **app_list}
+            "top_reels": top_reels(conn, ids, cur_dates), "high_performers": high_performers(conn, ids, cur_dates),
+            "high_rule": {"factor": HIGH_FACTOR, "min_views": HIGH_MIN, "baseline_days": BASELINE_DAYS},
+            "has_clicks": bool(conn.execute(f"SELECT 1 FROM installs_daily WHERE account_id IN ({ph}) "
+                                            "AND clicks IS NOT NULL LIMIT 1", ids).fetchone()),
+            **app_list}
 
 
 def channel(conn: sqlite3.Connection, account_id: str, days: int) -> dict | None:
@@ -196,7 +284,8 @@ def channel(conn: sqlite3.Connection, account_id: str, days: int) -> dict | None
     idx = {d: i for i, d in enumerate(dates)}
     n = len(dates)
     keys = ["views", "reel_views", "reach", "accounts_engaged", "total_interactions", "profile_views",
-            "link_taps", "follows", "unfollows", "net_followers", "installs", "clicks", "cost", "posts", "reel_delta"]
+            "link_taps", "follows", "unfollows", "net_followers", "installs", "clicks", "store_clicks", "cost", "posts",
+            "reel_delta"]
     daily = {k: [0] * n for k in keys}
     for r in conn.execute("SELECT * FROM account_daily WHERE account_id = ? AND date BETWEEN ? AND ?",
                           (account_id, dates[0], dates[-1])):
@@ -213,13 +302,16 @@ def channel(conn: sqlite3.Connection, account_id: str, days: int) -> dict | None
         i = idx[r["date"]]
         daily["installs"][i] = r["installs"] or 0
         daily["clicks"][i] = r["clicks"] or 0
+        daily["store_clicks"][i] = r["store_clicks"] or 0
     for r in conn.execute("SELECT date, SUM(amount) amt FROM costs WHERE account_id = ? AND date BETWEEN ? AND ? "
                           "GROUP BY date", (account_id, dates[0], dates[-1])):
         daily["cost"][idx[r["date"]]] = r["amt"] or 0
 
     reels = []
-    for r in conn.execute("SELECT * FROM reels WHERE account_id = ? ORDER BY posted_at DESC", (account_id,)):
-        snaps = conn.execute("SELECT * FROM reel_snapshots WHERE reel_id = ? ORDER BY snap_date", (r["id"],)).fetchall()
+    reel_rows = conn.execute("SELECT * FROM reels WHERE account_id = ? ORDER BY posted_at DESC", (account_id,)).fetchall()
+    snap_map = _snapshots_for(conn, [r["id"] for r in reel_rows])
+    for r in reel_rows:
+        snaps = snap_map[r["id"]]
         gained = reel_daily_views(snaps, r["posted_date"])
         in_window = sum(v for d, v in gained.items() if d in idx)
         for d, v in gained.items():
@@ -246,13 +338,16 @@ def channel(conn: sqlite3.Connection, account_id: str, days: int) -> dict | None
                     "media_count": a["media_count"], "picture": a["profile_picture_url"], "api_host": a["api_host"],
                     "utm_key": a["utm_key"] or a["username"], "last_synced_at": a["last_synced_at"],
                     "last_error": a["last_error"], "is_demo": bool(a["is_demo"]), "app_id": a["app_id"],
-                    "active": bool(a["active"]), "connected": bool(a["access_token"]),
+                    "active": bool(a["active"]), "connected": bool(a["has_token"]),
                     "synced_today": synced_today(a["last_synced_at"]), "next_sync_at": next_sync_at(),
                     "app_name": (conn.execute("SELECT name FROM apps WHERE id = ?", (a["app_id"],)).fetchone() or [None])[0]},
         "dates": dates, "daily": daily, "reels": reels,
-        # bio-link clicks from your own UTM tracking (Metabase clicks column), when imported
+        # bio-link visits from your own UTM tracking (PostHog), when imported
         "has_clicks": conn.execute("SELECT 1 FROM installs_daily WHERE account_id = ? AND clicks IS NOT NULL LIMIT 1",
                                    (account_id,)).fetchone() is not None,
+        "avg_views_per_post": post_stats(conn, [account_id], dates)[account_id]["avg_views"],
+        "high_performers": high_performers(conn, [account_id], dates),
+        "high_rule": {"factor": HIGH_FACTOR, "min_views": HIGH_MIN, "baseline_days": BASELINE_DAYS},
     }
 
 
@@ -280,8 +375,9 @@ def all_reels(conn: sqlite3.Connection, days: int, demo_mode: bool, app=None) ->
         WHERE a.active = 1 AND a.is_demo = ? AND r.posted_date >= ?{frag.replace("app_id", "a.app_id")}
         ORDER BY r.posted_at DESC LIMIT 3000
     """, (1 if demo_mode else 0, first, *fargs)).fetchall()
+    snap_map = _snapshots_for(conn, [r["id"] for r in rows])
     for r in rows:
-        snaps = conn.execute("SELECT * FROM reel_snapshots WHERE reel_id = ? ORDER BY snap_date", (r["id"],)).fetchall()
+        snaps = snap_map[r["id"]]
         last = snaps[-1] if snaps else None
         gained = reel_daily_views(snaps, r["posted_date"])
         d1 = gained.get(r["posted_date"], 0)

@@ -78,7 +78,7 @@ We'll also ship a `Dockerfile` and a `docker-compose.yml` (app + Caddy + backup)
 
 ## Part 3. Team sign-in, and the security work that comes with going live
 
-Today Fanout has one shared password. For a co-founder and a team, each person needs their own sign-in, and you need to be able to remove someone.
+Today Fanout has a sign-in page with one shared team password. For a co-founder and a team, each person needs their own sign-in, and you need to be able to remove someone.
 
 ### 3.1 Two ways to add sign-in (we support both)
 
@@ -113,7 +113,7 @@ Admins manage the people list in **Settings › People**: invite by email, chang
 These are what "industry-standard safeguards" (Terms 6.a.i) mean for this app:
 
 - [ ] **Sessions.** Cookies are `HttpOnly`, `Secure`, `SameSite=Lax`, and stored on the server so they can be revoked. Sessions time out after inactivity (say 12 h) and have an absolute limit (say 30 days).
-- [ ] **CSRF protection** on every POST. Today the POST endpoints rely only on basic auth, which browsers send automatically.
+- [x] **CSRF protection** on every POST: done for the shared-password sign-in (`SameSite=Lax` cookie plus an `Origin` check). Keep both when adding per-person sign-in.
 - [ ] **Encrypt Meta access tokens at rest** with a key from the environment (`FANOUT_SECRET_KEY`). The database alone then reveals nothing. This needs one small, well-known crypto library; it's the only dependency worth adding.
 - [ ] **Security headers.** HSTS, a strict Content-Security-Policy, `X-Frame-Options: DENY`, `Referrer-Policy`.
 - [ ] **Self-host the fonts.** Loading Google Fonts sends every visitor's IP to Google, which European courts have ruled a GDPR problem. Space Grotesk and Inter are OFL-licensed, so we can bundle them.
@@ -137,7 +137,7 @@ It prints PASS/WARN/FAIL with the Terms section for each check, and exits non-ze
 | Public URLs are HTTPS and reachable | `FANOUT_PUBLIC_URL` isn't `https://`, or `/privacy` doesn't return 200 to an anonymous request |
 | Sign-in is on | Production mode with no auth configured, or the server bound to a public interface without a proxy |
 | Secrets are secrets | App secret or tokens found in the repo or logs; `.env` readable by other users; tokens unencrypted |
-| Only official Meta hosts are called | Any outbound host other than `graph.instagram.com`, `graph.facebook.com`, `api.instagram.com`, `www.instagram.com/oauth` (login page) or the configured Metabase |
+| Only official Meta hosts are called | Any outbound host other than `graph.instagram.com`, `graph.facebook.com`, `api.instagram.com`, `www.instagram.com/oauth` (login page) or the configured PostHog endpoint |
 | Only the documented scopes are requested | `IG_SCOPES` includes anything beyond the read-only insights scopes |
 | No scraping code | Any HTTP client, headless browser or HTML parser pointed at instagram.com outside the OAuth flow |
 | Retention is configured and the purge ran in the last 48 h | Purge disabled or stale |
@@ -170,7 +170,7 @@ It prints PASS/WARN/FAIL with the Terms section for each check, and exits non-ze
 - [ ] **Run a secret scan before the first push.**
 - [ ] Keep `.env`, `data/` and backups ignored. Also ignore personal tool folders: `.claude/settings.local.json`, `.impeccable/critique/`, `.impeccable/audit/`, `.impeccable/config.local.json`.
 - [x] Keep `PRODUCT.md` (internal design brief) and the design tooling folders (`.claude/`, `.impeccable/`) out of the public repo. Both are in `.gitignore`.
-- [ ] Make Metabase one option among several: "Metabase card, or CSV, or any URL that returns rows". Your own Metabase details stay in your `.env` only.
+- [ ] Make PostHog one option among several: "PostHog endpoint, or CSV, or any URL that returns rows". Your own PostHog details stay in your `.env` only.
 
 ### 5.2 Files to add
 | File | Why |

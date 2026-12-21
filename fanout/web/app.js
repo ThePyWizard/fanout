@@ -25,6 +25,10 @@
   async function api(path, opts) {
     const r = await fetch(path, opts);
     const j = await r.json().catch(() => ({}));
+    if (r.status === 401 && j.login) {  // session ended: back to the sign-in page, keeping this view
+      location.replace("/login?next=" + encodeURIComponent(location.pathname) + location.hash);
+      return new Promise(() => {});
+    }
     if (!r.ok) throw new Error(j.error || r.statusText);
     return j;
   }
@@ -192,7 +196,7 @@
     try { setApps(await api("/api/apps")); } catch { /* picker stays hidden */ }
   }
 
-  const METRIC_NAME = { views: "Views", reel_views: "Reel views", installs: "Installs", ipk: "Installs / 1K views" };
+  const METRIC_NAME = { views: "Views", reel_views: "Reel views", installs: "Downloads", ipk: "Downloads / 1K views" };
   const fmtMetric = m => (m === "ipk" ? v => (v == null ? "—" : v.toFixed(2)) : fmt.full);
   function metricAt(c, m, i) {
     if (i < 0) return null;
@@ -217,7 +221,7 @@
     const settleFrom = Math.max(0, n - (d.settle_days ?? 2));
     const tz = d.report_tz || "America/Los_Angeles";
     const total = key => d.dates.map((_, i) => sum(d.channels.map(c => c.cur[key][i])));
-    const T = { views: total("views"), reel_views: total("reel_views"), installs: total("installs"), posts: total("posts"), follows: total("follows"), cost: total("cost"), link_taps: total("link_taps") };
+    const T = { views: total("views"), reel_views: total("reel_views"), installs: total("installs"), posts: total("posts"), follows: total("follows"), cost: total("cost"), link_taps: total("link_taps"), clicks: total("clicks"), store_clicks: total("store_clicks") };
     const S = k => sum(T[k]);
     const P = k => sum(d.channels.map(c => c.prev_totals[k]));
     const cpm = costRatio(S("cost"), S("views") / 1000), cpmPrev = costRatio(P("cost"), P("views") / 1000);
@@ -226,6 +230,8 @@
     const synced = d.channels.map(c => c.last_synced_at).filter(Boolean).sort().pop();
     const errors = d.channels.filter(c => c.last_error).length;
     const heroIpk = d.has_installs && ipk != null;
+    const postViews = sum(d.channels.map(c => c.post_views || 0)), postsMeasured = sum(d.channels.map(c => c.posts_measured || 0));
+    const avgPost = postsMeasured ? postViews / postsMeasured : null;
     const settleDates = d.dates.slice(settleFrom);
     const daily = f => d.dates.map((_, i) => f(i));
     const SP = {
@@ -241,14 +247,20 @@
       <p class="sub status">Data through <b>${fmt.dow(d.dates[n - 1])}</b> (${tzLabel(tz)})${settleDates.length ? ` · <span class="settling-note"><span class="hatch-swatch" aria-hidden="true"></span>${settleDates.map(fmt.date).join(" and ")} may still change</span>` : ""} · ${d.channels.length} channel${d.channels.length === 1 ? "" : "s"}${byApp ? ` across ${state.apps.apps.length} apps` : ""}${errors ? ` · <a class="err" href="#/settings">⚠ ${errors} channel${errors > 1 ? "s" : ""} failing</a>` : ""}</p>
       <div class="kpi-groups">
         ${kpiGroup("Conversion",
-          kpi("Installs / 1K views", ipk == null ? "—" : ipk.toFixed(2), ipk == null ? "" : delta(ipk, ipkPrev), ipk == null ? "Needs installs and views" : "Installs ÷ views × 1,000: how well views turn into installs", heroIpk, { values: SP.ipk, color: C().installs }) +
-          kpi("Installs", d.has_installs ? fmt.num(S("installs")) : "—", d.has_installs ? delta(S("installs"), P("installs")) : "", d.has_installs ? "From link-in-bio UTM attribution" : "Import installs from Metabase in Settings", false, { values: T.installs, color: C().installs }))}
+          kpi("Downloads / 1K views", ipk == null ? "—" : ipk.toFixed(2), ipk == null ? "" : delta(ipk, ipkPrev), ipk == null ? "Needs downloads and views" : "Downloads ÷ views × 1,000: how well views turn into downloads", heroIpk, { values: SP.ipk, color: C().installs }) +
+          kpi("Downloads", d.has_installs ? fmt.num(S("installs")) : "—", d.has_installs ? delta(S("installs"), P("installs")) : "", d.has_installs ? "Attributed to the bio link (PostHog)" : "Import downloads from PostHog in Settings", false, { values: T.installs, color: C().installs }))}
         ${kpiGroup("Reach",
           kpi("Views", fmt.num(S("views")), delta(S("views"), P("views")), "Every view of reels, posts and stories", !heroIpk, { values: T.views, color: C().views }) +
           kpi("Reel views", fmt.num(S("reel_views")), delta(S("reel_views"), P("reel_views")), S("views") ? `${Math.round(S("reel_views") / S("views") * 100)}% of all views` : "", false, { values: T.reel_views, color: C().reel }))}
+        ${d.has_clicks ? kpiGroup("Bio link",
+          kpi("Bio link visits", fmt.num(S("clicks")), delta(S("clicks"), P("clicks")), "People who opened a channel's bio link (PostHog UTM)", false, { values: T.clicks, color: C().reel }) +
+          kpi("Store clicks", fmt.num(S("store_clicks")), delta(S("store_clicks"), P("store_clicks")), S("clicks") ? `${Math.round(S("store_clicks") / S("clicks") * 100)}% of visitors tapped an app store button` : "Taps on an app store button", false, { values: T.store_clicks, color: C().installs })) : ""}
+        ${kpiGroup("Content",
+          kpi("Avg views per post", avgPost == null ? "—" : fmt.num(avgPost), "", "Average lifetime views of the reels posted in this period, as of the latest sync. Recent reels are still growing.", false) +
+          kpi("High performers", fmt.full((d.high_performers || []).length), "", `Reels posted in this period with at least ${d.high_rule.factor}× their channel's usual views`, false))}
         ${kpiGroup("Cost",
           kpi("CPM", fmt.money(cpm), cpm == null ? "" : delta(cpm, cpmPrev, true), d.has_costs ? "Your spend ÷ views × 1,000" : "Add spend in Settings", false, { values: SP.cpm, color: C().muted }) +
-          kpi("CPI", fmt.money(cpi), cpi == null ? "" : delta(cpi, cpiPrev, true), d.has_costs ? "Your spend ÷ installs" : "Add spend in Settings", false, { values: SP.cpi, color: C().muted }))}
+          kpi("CPI", fmt.money(cpi), cpi == null ? "" : delta(cpi, cpiPrev, true), d.has_costs ? "Your spend ÷ downloads" : "Add spend in Settings", false, { values: SP.cpi, color: C().muted }))}
         ${kpiGroup("Output",
           kpi("Reels posted", fmt.full(S("posts")), delta(S("posts"), P("posts")), "", false, { values: T.posts, color: C().views }) +
           kpi("Net followers", fmt.num(S("follows")), delta(S("follows"), P("follows")), "New follows minus unfollows", false, { values: T.follows, color: C().reel }))}
@@ -257,11 +269,12 @@
         <div class="card"><div class="card-head"><h2>Daily views, ${state.app === "all" ? "all channels" : "this app's channels"}</h2>
           <div class="legend"><span><i style="background:${C().views}"></i>All views</span><span><i class="line" style="background:${C().reel}"></i>Reel views</span><span><i style="background:${C().muted};border-radius:50%"></i>Reels posted</span></div></div>
           <div id="chViews"></div></div>
-        <div class="card"><div class="card-head"><h2>Daily installs, ${state.app === "all" ? "all channels" : "this app's channels"}</h2>
-          <span class="sub">from link-in-bio UTM attribution</span></div>
+        <div class="card"><div class="card-head"><h2>Daily downloads, ${state.app === "all" ? "all channels" : "this app's channels"}</h2>
+          <span class="sub">attributed to the bio link (PostHog)</span></div>
           <div id="chInstalls"></div></div>
       </div>
       ${topReelsCard(d.top_reels || [], { span: `${fmt.date(d.dates[0])} to ${fmt.date(d.dates[n - 1])}`, showChannel: true })}
+      ${highPerformersCard(d.high_performers || [], d.high_rule, true)}
       ${byApp ? `<div class="card section">
         <div class="card-head"><h2>Apps</h2><span class="sub">each app's channels added together · open an app to see only its channels</span></div>
         <div class="table-wrap" id="appsBoard"></div>
@@ -271,7 +284,7 @@
           <div><h2>Daily pulse by channel${byApp ? ", grouped by app" : ""}</h2><div class="sub">Each row is a channel, each square a day; stronger colour means more. A small bar under a square means a reel went up that day. Hatched days may still change. Use arrow keys to move between squares.</div></div>
           <div class="controls">
             <div class="seg" id="heatMetric" role="group" aria-label="Metric">
-              <button type="button" data-v="views">Views</button><button type="button" data-v="reel_views">Reel views</button><button type="button" data-v="installs">Installs</button><button type="button" data-v="ipk">Installs/1K views</button>
+              <button type="button" data-v="views">Views</button><button type="button" data-v="reel_views">Reel views</button><button type="button" data-v="installs">Downloads</button><button type="button" data-v="ipk">Downloads/1K views</button>
             </div>
             <div class="seg" id="heatScale" role="group" aria-label="Shading" title="How each square is shaded">
               <button type="button" data-v="all">across channels</button><button type="button" data-v="row">vs own range</button>
@@ -291,8 +304,8 @@
       return `<div class="t-title">${fmt.dow(d.dates[i])}</div>
         <div class="t-row"><span><i style="background:${C().views}"></i>All views</span><b>${fmt.full(v)}</b></div>
         <div class="t-row"><span><i style="background:${C().reel}"></i>Reel views</span><b>${fmt.full(T.reel_views[i])}</b></div>
-        <div class="t-row"><span><i style="background:${C().installs}"></i>Installs</span><b>${fmt.full(T.installs[i])}</b></div>
-        <div class="t-row"><span>Installs / 1K views</span><b>${v ? (T.installs[i] / v * 1000).toFixed(2) : "—"}</b></div>
+        <div class="t-row"><span><i style="background:${C().installs}"></i>Downloads</span><b>${fmt.full(T.installs[i])}</b></div>
+        <div class="t-row"><span>Downloads / 1K views</span><b>${v ? (T.installs[i] / v * 1000).toFixed(2) : "—"}</b></div>
         <div class="t-row"><span>Reels posted</span><b>${T.posts[i]}</b></div>
         ${i >= settleFrom ? `<div class="t-note">Still settling: Meta may revise this day</div>` : ""}`;
     };
@@ -305,8 +318,8 @@
       });
       timeseries(document.getElementById("chInstalls"), {
         dates: d.dates, height: 240, settleFrom, sync: "overview", tip: dayTip,
-        aria: `Daily installs across ${state.app === "all" ? "all channels" : appName(state.app)}, ${span}: ${d.has_installs ? fmt.num(S("installs")) + " in total" : "no install data"}`,
-        series: [{ label: "Installs", color: C().installs, values: T.installs, type: "bar" }],
+        aria: `Daily downloads across ${state.app === "all" ? "all channels" : appName(state.app)}, ${span}: ${d.has_installs ? fmt.num(S("installs")) + " in total" : "no download data"}`,
+        series: [{ label: "Downloads", color: C().installs, values: T.installs, type: "bar" }],
       });
     };
     draw();
@@ -370,6 +383,29 @@
     </div>`;
   }
 
+  function highPerformersCard(list, rule, showChannel) {
+    const what = `at least ${rule.factor}× the channel's usual views (median of its reels from the last ${rule.baseline_days} days) and ${fmt.full(rule.min_views)}+ views`;
+    if (!list.length) return `<div class="card section"><div class="card-head"><h2>High performers</h2><span class="sub">reels posted in this period with ${esc(what)}</span></div><p class="sub">None in this period yet.</p></div>`;
+    const items = list.map(r => {
+      const href = r.permalink || `#/channel/${encodeURIComponent(r.account_id)}`;
+      const ext = r.permalink ? ` target="_blank" rel="noopener"` : "";
+      const label = `${showChannel ? "@" + r.username + ", " : ""}${fmt.full(r.views)} views, ${r.multiple} times usual${r.permalink ? ", opens on Instagram" : ""}`;
+      return `<li class="tr-item">
+        <a class="tr-media" href="${esc(href)}"${ext} aria-label="${esc(label)}">
+          ${r.thumbnail_url ? `<img src="${esc(r.thumbnail_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
+          <span class="tr-rank" aria-hidden="true">${r.multiple}×</span>
+          ${r.permalink ? `<span class="tr-open" aria-hidden="true">↗</span>` : ""}
+        </a>
+        <div class="tr-views"><b>${fmt.num(r.views)}</b> <span class="sub">views</span></div>
+        <div class="tr-caption">${esc(r.caption || "untitled")}</div>
+        <div class="tr-meta sub">${showChannel ? `<a href="#/channel/${encodeURIComponent(r.account_id)}">@${esc(r.username)}</a> · ` : ""}usual ${fmt.num(r.usual_views)} · posted ${fmt.date(r.posted_date)}</div>
+      </li>`;
+    }).join("");
+    return `<div class="card section">
+      <div class="card-head"><h2>High performers</h2><span class="sub">reels posted in this period with ${esc(what)} · best first</span></div>
+      <ol class="top-reels">${items}</ol>
+    </div>`;
+  }
   function renderAppsBoard(d) {
     const groups = [...state.apps.apps.map(a => ({ id: String(a.id), name: a.name })), { id: "none", name: "No app" }]
       .map(g => ({ ...g, chans: d.channels.filter(c => String(c.app_id ?? "none") === g.id) }))
@@ -385,7 +421,7 @@
     const color = C().views;
     document.getElementById("appsBoard").innerHTML = `<table class="data apps"><thead><tr>
         <th scope="col" class="left">App</th><th scope="col">Channels</th><th scope="col">Views</th><th scope="col">Δ views</th><th scope="col">Daily views</th>
-        <th scope="col">Installs</th><th scope="col">Δ installs</th><th scope="col">Installs / 1K views</th><th scope="col">CPI</th><th scope="col">Reels</th></tr></thead><tbody>
+        <th scope="col">Downloads</th><th scope="col">Δ downloads</th><th scope="col">Downloads / 1K views</th><th scope="col">CPI</th><th scope="col">Reels</th></tr></thead><tbody>
       ${rows.map(r => `<tr class="click" data-app-row="${esc(r.id)}">
         <th scope="row" class="left"><button type="button" class="linklike strong" data-app="${esc(r.id)}">${esc(r.name)}</button></th>
         <td>${r.chans.length}</td><td><b>${fmt.num(r.views)}</b></td><td>${delta(r.views, r.prevViews)}</td><td>${sparkline(r.daily, color)}</td>
@@ -403,7 +439,7 @@
     else if (state.heatSort === "trend") rows.sort((a, b) => momentum(b.c, metric) - momentum(a.c, metric));
     else rows.sort((a, b) => tot(b) - tot(a));
     const globalMax = Math.max(1e-9, ...rows.flatMap(r => r.vals.map(v => v || 0)));
-    const label = { views: "views", reel_views: "reel views", installs: "installs", ipk: "installs / 1K views" }[metric];
+    const label = { views: "views", reel_views: "reel views", installs: "downloads", ipk: "downloads / 1K views" }[metric];
     const f = fmtMetric(metric);
     const showEvery = Math.max(1, Math.ceil(d.dates.length / 15));
     const last = d.dates.length - 1;
@@ -507,7 +543,8 @@
         c, views, prevViews: c.prev_totals.views, reelViews: sum(c.cur.reel_views), installs, prevInstalls: c.prev_totals.installs,
         ipk: ratio(installs, views / 1000), posts: sum(c.cur.posts), followers: c.followers, cost,
         cpm: costRatio(cost, views / 1000), cpi: costRatio(cost, installs), chg: change(views, c.prev_totals.views), net: sum(c.cur.follows),
-        perReel: ratio(sum(c.cur.reel_views), sum(c.cur.posts)),
+        perReel: ratio(sum(c.cur.reel_views), sum(c.cur.posts)), avgPost: c.avg_views_per_post,
+        visits: sum(c.cur.clicks || []),
       };
     });
     const cols = [
@@ -519,8 +556,10 @@
       ["trend", "Daily views", null],
       ["posts", "Reels", r => r.posts],
       ["perReel", "Reel views / reel", r => r.perReel],
-      ["installs", "Installs", r => r.installs],
-      ["ipk", "Inst / 1K views", r => r.ipk],
+      ["avgPost", "Avg views / post", r => r.avgPost],
+      ...(d.has_clicks ? [["visits", "Bio visits", r => r.visits]] : []),
+      ["installs", "Downloads", r => r.installs],
+      ["ipk", "Downloads / 1K views", r => r.ipk],
       ["cpm", "CPM", r => r.cpm],
       ["cpi", "CPI", r => r.cpi],
       ["net", "Net followers", r => r.net],
@@ -546,6 +585,8 @@
         <td>${sparkline(r.c.cur.views, color)}</td>
         <td>${r.posts}</td>
         <td>${fmt.num(r.perReel)}</td>
+        <td>${r.avgPost == null ? "—" : fmt.num(r.avgPost)}</td>
+        ${d.has_clicks ? `<td>${fmt.num(r.visits)}</td>` : ""}
         <td>${d.has_installs ? fmt.num(r.installs) : "—"}</td>
         <td>${r.ipk == null ? "—" : r.ipk.toFixed(2)}</td>
         <td>${fmt.money(r.cpm)}</td>
@@ -580,40 +621,44 @@
       <p class="sub status">${a.app_id ? `<button type="button" class="linklike" data-app="${a.app_id}">${esc(a.app_name || "App")}</button> · ` : ""}${a.name ? esc(a.name) + " · " : ""}${fmt.num(a.followers)} followers · UTM key <code>${esc(a.utm_key)}</code> · ${a.api_host === "facebook" ? "Unified / Facebook Login" : "Instagram Login"}${a.last_error ? ` · <span class="err">⚠ ${esc(a.last_error)}</span>` : ""}</p>
       <div class="kpi-groups">
         ${kpiGroup("Conversion",
-          kpi("Installs / 1K views", views && installs ? (installs / views * 1000).toFixed(2) : "—", "", installs ? "Installs ÷ views × 1,000" : "Needs installs: import them in Settings", !!installs, { values: installs ? ipkD : [], color: C().installs }) +
-          kpi("Installs", fmt.num(installs), "", "From link-in-bio UTM attribution", false, { values: D.installs, color: C().installs }))}
+          kpi("Downloads / 1K views", views && installs ? (installs / views * 1000).toFixed(2) : "—", "", installs ? "Downloads ÷ views × 1,000" : "Needs downloads: import them in Settings", !!installs, { values: installs ? ipkD : [], color: C().installs }) +
+          kpi("Downloads", fmt.num(installs), "", "Attributed to the bio link (PostHog)", false, { values: D.installs, color: C().installs }))}
         ${kpiGroup("Reach",
           kpi("Views", fmt.num(views), "", "Every view of reels, posts and stories", !installs, { values: D.views, color: C().views }) +
           kpi("Reel views", fmt.num(sum(D.reel_views)), "", views ? `${Math.round(sum(D.reel_views) / views * 100)}% of all views` : "", false, { values: D.reel_views, color: C().reel }))}
+        ${kpiGroup("Content",
+          kpi("Avg views per post", d.avg_views_per_post == null ? "—" : fmt.num(d.avg_views_per_post), "", "Average lifetime views of this channel's reels posted in this period, as of the latest sync", false) +
+          kpi("High performers", fmt.full(d.high_performers.length), "", `Reels posted in this period with at least ${d.high_rule.factor}× this channel's usual views`, false))}
         ${kpiGroup("Cost",
           kpi("CPM", fmt.money(costRatio(cost, views / 1000)), "", cost ? "Your spend ÷ views × 1,000" : "No spend entered", false, { values: cpmD, color: C().muted }) +
-          kpi("CPI", fmt.money(costRatio(cost, installs)), "", cost ? "Your spend ÷ installs" : "No spend entered", false, { values: cpiD, color: C().muted }))}
+          kpi("CPI", fmt.money(costRatio(cost, installs)), "", cost ? "Your spend ÷ downloads" : "No spend entered", false, { values: cpiD, color: C().muted }))}
         ${kpiGroup("Audience",
           kpi("Reach (sum of daily)", fmt.num(sum(D.reach)), "", "Daily reach counts a person once per day", false, { values: D.reach, color: C().views }) +
           (d.has_clicks
-            ? kpi("Bio link clicks", fmt.num(sum(D.clicks)), "", "Visits from this channel's bio link, counted by your own UTM tracking (Metabase)", false, { values: D.clicks, color: C().reel })
-            : kpi("Bio link taps (Meta)", fmt.num(sum(D.link_taps)), "", "Meta's website_clicks. Meta may under-count taps on Instagram's Links section; import UTM clicks from Metabase for your own count", false, { values: D.link_taps, color: C().reel })))}
+            ? kpi("Bio link visits", fmt.num(sum(D.clicks)), "", `People who opened this channel's bio link (PostHog UTM) · ${fmt.num(sum(D.store_clicks))} tapped a store button`, false, { values: D.clicks, color: C().reel })
+            : kpi("Bio link taps (Meta)", fmt.num(sum(D.link_taps)), "", "Meta's website_clicks. Meta may under-count taps on Instagram's Links section; import UTM visits from PostHog for your own count", false, { values: D.link_taps, color: C().reel })))}
       </div>
       <div class="stack">
         <div class="card"><div class="card-head"><h2>Daily views</h2><div class="legend"><span><i style="background:${C().views}"></i>All views</span><span><i class="line" style="background:${C().reel}"></i>Reel views</span><span><i style="background:${C().muted};border-radius:50%"></i>Reels posted</span></div></div><div id="cV"></div></div>
         <div class="grid two">
-          <div class="card"><div class="card-head"><h2>Daily installs</h2><span class="sub">link-in-bio UTM</span></div><div id="cI"></div></div>
-          <div class="card"><div class="card-head"><h2>${d.has_clicks ? "Bio link clicks" : "Bio link taps (Meta)"}</h2>${d.has_clicks
-            ? `<div class="legend"><span><i style="background:${C().reel}"></i>UTM clicks (Metabase)</span><span><i class="line" style="background:${C().muted}"></i>Taps reported by Meta</span></div>`
-            : `<span class="sub">Meta's count, often low · set <code>METABASE_CLICKS_COL</code> for your own</span>`}</div><div id="cT"></div></div>
+          <div class="card"><div class="card-head"><h2>Daily downloads</h2><span class="sub">link-in-bio UTM</span></div><div id="cI"></div></div>
+          <div class="card"><div class="card-head"><h2>${d.has_clicks ? "Bio link visits" : "Bio link taps (Meta)"}</h2>${d.has_clicks
+            ? `<div class="legend"><span><i style="background:${C().reel}"></i>Visits (PostHog)</span><span><i class="line" style="background:${C().installs}"></i>Store clicks</span><span><i class="line" style="background:${C().muted}"></i>Taps reported by Meta</span></div>`
+            : `<span class="sub">Meta's count, often low · import from PostHog for your own</span>`}</div><div id="cT"></div></div>
         </div>
         ${topReelsCard(d.reels.filter(r => r.views_in_range > 0).sort((x, y) => y.views_in_range - x.views_in_range).slice(0, 8)
           .map(r => ({ ...r, account_id: a.id, username: a.username, lifetime_views: r.lifetime.views })),
           { span: `${fmt.date(d.dates[0])} to ${fmt.date(d.dates[d.dates.length - 1])}`, showChannel: false })}
+        ${d.high_performers.length ? highPerformersCard(d.high_performers, d.high_rule, false) : ""}
         <div class="card" id="reelDetail" hidden></div>
         <div class="card"><div class="card-head"><h2>Reels</h2><span class="sub">views gained in this period come from day-over-day snapshots · click a reel for its daily curve</span></div><div class="table-wrap" id="cR"></div></div>
       </div>`;
     const draw = () => {
       timeseries(document.getElementById("cV"), { dates: d.dates, markers: D.posts, height: 240,
         series: [{ label: "All views", color: C().views, values: D.views, type: "area" }, { label: "Reel views", color: C().reel, values: D.reel_views, type: "line" }] });
-      timeseries(document.getElementById("cI"), { dates: d.dates, height: 200, series: [{ label: "Installs", color: C().installs, values: D.installs, type: "bar" }] });
+      timeseries(document.getElementById("cI"), { dates: d.dates, height: 200, series: [{ label: "Downloads", color: C().installs, values: D.installs, type: "bar" }] });
       timeseries(document.getElementById("cT"), { dates: d.dates, height: 200, series: d.has_clicks
-        ? [{ label: "UTM clicks", color: C().reel, values: D.clicks, type: "bar" }, { label: "Meta taps", color: C().muted, values: D.link_taps, type: "line" }]
+        ? [{ label: "Visits", color: C().reel, values: D.clicks, type: "bar" }, { label: "Store clicks", color: C().installs, values: D.store_clicks, type: "line" }, { label: "Meta taps", color: C().muted, values: D.link_taps, type: "line" }]
         : [{ label: "Meta taps", color: C().reel, values: D.link_taps, type: "bar" }] });
     };
     draw();
@@ -740,7 +785,7 @@
       </div>
 
       <div class="card" id="appsCard">
-        <div class="card-head"><h2>Apps (${d.apps.length})</h2><span class="sub">group channels by the mobile app they drive installs to; the top bar then switches between apps</span></div>
+        <div class="card-head"><h2>Apps (${d.apps.length})</h2><span class="sub">group channels by the mobile app they drive downloads to; the top bar then switches between apps</span></div>
         ${d.apps.length ? `<table class="data"><thead><tr><th scope="col" class="left">App name</th><th scope="col">Channels</th><th scope="col"></th></tr></thead><tbody>
           ${d.apps.map(p => `<tr><td class="left"><input type="text" data-app-name="${p.id}" value="${esc(p.name)}" aria-label="Name of app ${esc(p.name)}" size="28" maxlength="80"></td>
             <td>${p.channels}</td>
@@ -756,8 +801,8 @@
       <div class="card">
         <div class="card-head"><h2>Accounts (${real.length})</h2>
           <div class="controls"><button class="btn" id="syncBtn" ${real.some(a => a.active && !a.synced_today) ? "" : `disabled title="Every channel has synced today. Next sync possible ${esc(localTime(d.next_sync_at))}."`}>Sync all channels</button>
-          <button class="btn" id="mbBtn" ${d.config.metabase ? "" : "disabled title='Set METABASE_URL, METABASE_API_KEY, METABASE_CARD_ID in .env'"}>Import installs from Metabase</button></div></div>
-        ${real.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Account</th><th class="left">App</th><th class="left">UTM key (Metabase value)</th><th>Login</th><th>Token</th><th>Last sync</th><th class="left">Status</th><th></th></tr></thead><tbody>
+          <button class="btn" id="mbBtn" ${d.config.posthog ? "" : "disabled title='Set POSTHOG_API_KEY and POSTHOG_PROJECTS in .env'"}>Import from PostHog</button></div></div>
+        ${real.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Account</th><th class="left">App</th><th class="left">UTM key (utm_campaign)</th><th>Login</th><th>Token</th><th>Last sync</th><th class="left">Status</th><th></th></tr></thead><tbody>
         ${real.map(a => `<tr><td>@${esc(a.username)}</td>
           <td class="left"><select data-acc-app="${esc(a.id)}" aria-label="App for @${esc(a.username)}"><option value="">No app</option>${d.apps.map(p => `<option value="${p.id}" ${String(a.app_id) === String(p.id) ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></td>
           <td class="left"><input type="text" data-utm="${esc(a.id)}" value="${esc(a.utm_key || "")}" placeholder="${esc(a.username)}" size="18"></td>
@@ -771,8 +816,8 @@
         <pre class="log" id="jobLog" ${d.job.log.length || d.job.running ? "" : "hidden"}>${esc(d.job.log.join("\n"))}</pre>
       </div>
 
-      ${d.unmapped.length ? `<div class="card"><div class="card-head"><h2>UTM values with no channel</h2><span class="sub">installs Metabase reported for values no account's UTM key matches</span></div>
-        <table class="data"><thead><tr><th class="left">UTM value</th><th>Installs</th><th class="left">Assign to</th></tr></thead><tbody>
+      ${d.unmapped.length ? `<div class="card"><div class="card-head"><h2>UTM values with no channel</h2><span class="sub">downloads PostHog reported for utm_campaign values no account's UTM key matches</span></div>
+        <table class="data"><thead><tr><th class="left">UTM value</th><th>Downloads</th><th class="left">Assign to</th></tr></thead><tbody>
         ${d.unmapped.map(u => `<tr><td class="left"><code>${esc(u.utm_value)}</code></td><td>${fmt.full(u.installs)}</td><td class="left"><select data-assign="${esc(u.utm_value)}"><option value="">choose…</option>${real.map(a => `<option value="${esc(a.id)}">@${esc(a.username)}</option>`).join("")}</select></td></tr>`).join("")}
         </tbody></table></div>` : ""}
 
@@ -823,7 +868,7 @@
     const start = async (path, body) => { const r = await post(path, body); if (!r.started) alertBox("A job is already running."); watchJob(); };
     document.getElementById("syncBtn").onclick = () => start("/api/sync");
     bindSyncButtons($app);
-    document.getElementById("mbBtn").onclick = () => start("/api/import/metabase");
+    document.getElementById("mbBtn").onclick = () => start("/api/import/posthog");
     const appAdd = async () => {
       const name = document.getElementById("appNew").value.trim();
       if (!name) { document.getElementById("appNew").focus(); return; }
@@ -857,7 +902,7 @@
       if (b.dataset.armed) { await post(`/api/accounts/${encodeURIComponent(b.dataset.forget)}/forget`); route(); return; }
       b.dataset.armed = "1"; b.textContent = `Confirm: delete @${b.dataset.name}`;
     });
-    $app.querySelectorAll("[data-assign]").forEach(s => s.onchange = async () => { if (!s.value) return; await post("/api/unmapped/assign", { utm_value: s.dataset.assign, account_id: s.value }); alertBox("Mapped. Re-run the Metabase import to pull those installs in."); });
+    $app.querySelectorAll("[data-assign]").forEach(s => s.onchange = async () => { if (!s.value) return; await post("/api/unmapped/assign", { utm_value: s.dataset.assign, account_id: s.value }); alertBox("Mapped. Re-run the PostHog import to pull those downloads in."); });
     document.getElementById("costAdd").onclick = async () => {
       const amt = document.getElementById("costAmt").value;
       if (!amt) return;
@@ -945,10 +990,15 @@
   }
   setSide(localStorage.getItem("fanout.side") === "collapsed", false);
   sideBtn.onclick = () => setSide(!shell.classList.contains("collapsed"), true);
+  api("/api/session").then(s => {
+    if (!s.auth) return;
+    document.getElementById("signOut").hidden = false;
+    document.querySelector(".side-foot").classList.add("has-auth");
+  }).catch(() => {});
   const savedTheme = localStorage.getItem("fanout.theme");
   if (savedTheme) document.documentElement.dataset.theme = savedTheme;
   document.getElementById("themeToggle").onclick = () => {
-    const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    const dark = document.documentElement.dataset.theme === "dark";  // light unless someone chose dark
     document.documentElement.dataset.theme = dark ? "light" : "dark";
     localStorage.setItem("fanout.theme", document.documentElement.dataset.theme);
     route();

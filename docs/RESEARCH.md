@@ -42,7 +42,7 @@ Daily (`period=day`, `metric_type=total_value`): `views` (breakdown `media_produ
 - **Meta keeps account metrics for about 90 days.** `follower_count` covers only the last 30 days and needs at least 100 followers. Fanout backfills 88 days on the first sync and keeps every day after that in its own database, so your history grows past Meta's window.
 - Data can be **up to 48 hours late**. Each sync re-reads the last 3 days.
 - "Day" is reported on Pacific time. Fanout uses `America/Los_Angeles` day boundaries so its days line up with Meta's.
-- `profile_links_taps` and `website_clicks` count taps on your bio link, which feed your UTM funnel. They're useful to compare with Metabase installs: taps → installs is your landing-page conversion rate.
+- `profile_links_taps` and `website_clicks` count taps on your bio link, which feed your UTM funnel. They're useful to compare with PostHog installs: taps → installs is your landing-page conversion rate.
 
 ### Rate limits
 Instagram Platform allows **4800 × (accounts reached in the last 24 h)** calls per app–account pair in a rolling 24 hours. Estimated usage per account: about 270 calls on the first sync (88 days × 3 calls, plus media pages), then about 15 calls plus one per tracked reel each day. That is well within the limit for any account that is actually posting.
@@ -51,9 +51,9 @@ Instagram Platform allows **4800 × (accounts reached in the last 24 h)** calls 
 
 Organic reels **have no CPM**. Meta reports CPM only for paid ads, through the Marketing API (`ads_read`). Fanout computes an **effective CPM and CPI** from the spend you enter per channel (creators, editing, boosts): CPM = spend ÷ views × 1000 and CPI = spend ÷ installs. If you also boost reels or run ads from these accounts, we can add a Marketing API pull for real ad CPM later. That needs `ads_read` on the ad account.
 
-## 4. Attribution from Metabase
+## 4. Attribution from PostHog
 
-Fanout calls the official Metabase API, `POST /api/card/{id}/query/json` with an `X-API-Key` header, against one saved question that returns `date, utm_source, installs` (column names are configurable). Each UTM value maps to a channel through its **UTM key**, which defaults to the username and can be edited in Settings. Values that match no channel are listed in Settings so you can assign them. A CSV import is also available.
+Fanout calls one PostHog endpoint per project, `POST /api/projects/{id}/endpoints/{name}/run` with a personal API key scoped to `endpoint:read`. The endpoint is a saved HogQL query that returns `date, utm_campaign, bio_visits, store_clicks, installs` per Pacific day. Each UTM value maps to a channel through its **UTM key**, which defaults to the username and can be edited in Settings. Values that match no channel are listed in Settings so you can assign them. A CSV import is also available.
 
 The join is **channel × day**, aggregated on both sides. No individual's data is matched to Instagram data, and that keeps it clearly within Meta's rules (see 5b).
 
@@ -101,6 +101,6 @@ Before relying on the numbers, check that your link-in-bio tool and your app use
 - Meta Platform Terms: https://developers.facebook.com/terms/
 - Developer Policies: https://developers.facebook.com/devpolicy/
 - Data deletion callback: https://developers.facebook.com/docs/development/create-an-app/app-dashboard/data-deletion-callback
-- Metabase card API: https://www.metabase.com/docs/latest/api/card, Metabase API keys: https://www.metabase.com/learn/metabase-basics/administration/administration-and-operation/metabase-api
+- PostHog endpoints: https://posthog.com/docs/endpoints, PostHog personal API keys: https://posthog.com/docs/api#private-endpoint-authentication
 
 **Not verified directly:** the token refresh endpoint (`graph.instagram.com/refresh_access_token`) is Meta's documented flow, but its page wasn't fetched during this research. The Instagram Terms of Use scraping clause also wasn't fetched.

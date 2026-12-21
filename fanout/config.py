@@ -30,10 +30,15 @@ def get(key: str, default: str = "") -> str:
 
 # Storage / server
 DB_PATH = Path(get("FANOUT_DB_PATH", str(ROOT / "data" / "fanout.db")))
+# Postgres (e.g. Supabase): set DATABASE_URL to use it instead of the SQLite file above.
+DATABASE_URL = get("DATABASE_URL")
+DB_SCHEMA = get("FANOUT_DB_SCHEMA", "fanout")       # tables go here, not in Supabase's API-exposed "public"
+# Where Meta access tokens are kept when DATABASE_URL is set: a local file that never leaves this machine.
+TOKENS_PATH = Path(get("FANOUT_TOKENS_PATH", str(ROOT / "data" / "tokens.db")))
 HOST = get("FANOUT_HOST", "127.0.0.1")
 PORT = int(get("FANOUT_PORT", "8787"))
 PUBLIC_URL = get("FANOUT_PUBLIC_URL", f"http://localhost:{PORT}").rstrip("/")
-DASHBOARD_PASSWORD = get("FANOUT_DASHBOARD_PASSWORD")  # HTTP basic auth when set (user: any)
+DASHBOARD_PASSWORD = get("FANOUT_DASHBOARD_PASSWORD")  # sign-in page + session cookie when set (see auth.py)
 
 # Meta / Instagram
 GRAPH_VERSION = get("META_GRAPH_VERSION", "v27.0")
@@ -60,13 +65,18 @@ REEL_DAILY_DAYS = int(get("FANOUT_REEL_DAILY_DAYS", "45"))    # snapshot every d
 REEL_WEEKLY_DAYS = int(get("FANOUT_REEL_WEEKLY_DAYS", "180"))  # then weekly until this age, then stop
 ACCOUNT_BACKFILL_DAYS = int(get("FANOUT_ACCOUNT_BACKFILL_DAYS", "88"))  # Meta keeps user metrics ~90 days
 
-# Metabase (installs by UTM)
-METABASE_URL = get("METABASE_URL").rstrip("/")
-METABASE_API_KEY = get("METABASE_API_KEY")
-METABASE_CARD_ID = get("METABASE_CARD_ID")
-METABASE_DATE_COL = get("METABASE_DATE_COL", "date")
-METABASE_KEY_COL = get("METABASE_KEY_COL", "utm_campaign")
-METABASE_INSTALLS_COL = get("METABASE_INSTALLS_COL", "installs")
-METABASE_CLICKS_COL = get("METABASE_CLICKS_COL")      # optional
-METABASE_REVENUE_COL = get("METABASE_REVENUE_COL")    # optional
-METABASE_LOOKBACK_DAYS = int(get("METABASE_LOOKBACK_DAYS", "120"))
+# PostHog (bio-link visits, store clicks and installs by utm_campaign; see posthog.py)
+POSTHOG_HOST = get("POSTHOG_HOST", "https://us.posthog.com").rstrip("/")  # EU cloud: https://eu.posthog.com
+POSTHOG_API_KEY = get("POSTHOG_API_KEY")          # personal API key, scope endpoint:read only
+POSTHOG_PROJECTS = get("POSTHOG_PROJECTS")        # project IDs, comma-separated; pin a version with id:version
+POSTHOG_ENDPOINT = get("POSTHOG_ENDPOINT", "instagram_bio_link_daily")
+
+# Daily email (see digest.py). Any SMTP server: Google Workspace / Gmail with an app password
+# (smtp.gmail.com:587), or a sending service such as Resend, Postmark, SES or Brevo.
+SMTP_HOST = get("FANOUT_SMTP_HOST")
+SMTP_PORT = int(get("FANOUT_SMTP_PORT", "587"))   # 465 = implicit TLS, otherwise STARTTLS
+SMTP_USER = get("FANOUT_SMTP_USER")
+SMTP_PASSWORD = get("FANOUT_SMTP_PASSWORD")
+MAIL_FROM = get("FANOUT_MAIL_FROM")
+MAIL_FROM_NAME = get("FANOUT_MAIL_FROM_NAME", "Fanout")   # sender name shown in the inbox
+DIGEST_TO = get("FANOUT_DIGEST_TO")               # comma-separated recipients

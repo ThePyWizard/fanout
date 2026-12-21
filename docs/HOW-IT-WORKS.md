@@ -13,9 +13,9 @@ This document explains the whole tool from end to end: where every number comes 
  │  accounts            │  reel list + lifetime stats │                            │
  └──────────────────────┘                             │                            │
                                                       │        SQLite database     │
- ┌──────────────────────┐   Metabase card API (JSON)  │        data/fanout.db      │
- │  Metabase            │ ◀────────────────────────── │                            │
- │  installs by UTM/day │                             │   fanout import-metabase   │
+ ┌──────────────────────┐   PostHog endpoint (JSON)   │        data/fanout.db      │
+ │  PostHog             │ ◀────────────────────────── │                            │
+ │  visits/installs/day │                             │   fanout import-posthog    │
  └──────────────────────┘                             └─────────────┬──────────────┘
                                                                     │ SQL
  ┌──────────────────────┐   your spend (Settings/CSV)               ▼
@@ -27,8 +27,8 @@ This document explains the whole tool from end to end: where every number comes 
 
 Fanout has three jobs, and they run independently:
 
-1. **Collect.** Once a day, `sync` asks Meta for each account's daily numbers and each reel's running totals. `import-metabase` pulls installs per channel per day.
-2. **Store.** Everything goes into one SQLite file, `data/fanout.db`. Meta only keeps about 90 days of account data, so this file becomes your long-term history.
+1. **Collect.** Once a day, `sync` asks Meta for each account's daily numbers and each reel's running totals. After the channels, it calls a PostHog endpoint for bio-link visits, store clicks and installs per channel per day (`import-posthog` does only that part).
+2. **Store.** Everything goes into one database: the SQLite file `data/fanout.db`, or Postgres when `DATABASE_URL` is set (section 9). Meta only keeps about 90 days of account data, so this file becomes your long-term history.
 3. **Show.** `serve` runs a small web server. The browser asks it for JSON, and the page draws the charts and tables.
 
 It is plain Python (standard library only) plus vanilla JavaScript. There are no frameworks and nothing to install.
@@ -43,14 +43,16 @@ It is plain Python (standard library only) plus vanilla JavaScript. There are no
 | `fanout/db.py` | Creates the database tables and holds small helpers (key-value store, delete-an-account). |
 | `fanout/meta_api.py` | Talks to Meta: builds requests, retries, reads errors, follows pages, handles the OAuth login and token refresh. |
 | `fanout/sync.py` | The daily collector. Decides what to fetch for each account and writes it to the database. |
-| `fanout/metabase.py` | Imports installs from a Metabase saved question (or a CSV) and maps UTM values to channels. |
+| `fanout/posthog.py` | Calls the PostHog endpoint for bio-link visits, store clicks and installs. |
+| `fanout/attribution.py` | Maps UTM rows (from PostHog or a CSV) to channels and stores them in `installs_daily`. |
 | `fanout/costs.py` | Adds spend entries and spreads each one across its days. |
+| `fanout/digest.py` | Builds and sends the daily email (SMTP). |
 | `fanout/analytics.py` | Every calculation behind the dashboard: totals, period comparisons, snapshot → daily gain. |
 | `fanout/server.py` | The web server: JSON API endpoints, the Instagram login callback, and static files. |
 | `fanout/demo.py` | Generates 30 simulated channels, labelled SIMULATED, so the dashboard can be explored with no accounts. |
 | `fanout/__main__.py` | The `python3 -m fanout …` commands. |
 | `fanout/web/` | The dashboard: `index.html`, `styles.css` (Fanout brand), `charts.js` (SVG charts), `app.js` (pages), plus `privacy.html`, `data-deletion.html` and `mark.svg`. |
-| `tests/test_sync.py` | Offline tests that replay fake Meta and Metabase responses through the real code. |
+| `tests/test_sync.py` | Offline tests that replay fake Meta and PostHog responses through the real code. |
 | `deploy/com.fanout.sync.plist` | Runs the daily jobs on a Mac. The cron line for Linux is inside it. |
 
 ---
@@ -164,20 +166,52 @@ The same deltas, summed per day across a channel's reels, give the channel page'
 
 ---
 
-## 6. Installs from Metabase
+## 6. Bio-link visits and installs from PostHog
 
-`metabase.import_metabase()`:
+Each PostHog project (one per app) holds a saved query exposed as an endpoint, `instagram_bio_link_daily`, materialised and refreshed every 6 hours:
 
-1. `POST {METABASE_URL}/api/card/{METABASE_CARD_ID}/query/json` with header `X-API-Key`. Metabase runs your saved question and returns its rows as JSON.
-2. For each row, it reads the date (`METABASE_DATE_COL`, which accepts `2026-12-01`, `2026-12-01T00:00:00Z`, `12/01/2026` and similar), the UTM value (`METABASE_KEY_COL`) and installs (`METABASE_INSTALLS_COL`), plus optional clicks and revenue.
-3. **Matching to a channel:** the UTM value is lower-cased and stripped of `@` and spaces, then compared with every account's **UTM key** (defaulting to its username).
-   - Match: added to `installs_daily` for that account and date. Several rows for the same channel and day (for example two campaigns) are **summed**.
+```sql
+SELECT toDate(toTimeZone(timestamp, 'America/Los_Angeles')) AS date,
+       replaceRegexpAll(lower(trim(toString(properties.utm_campaign))), '/+$', '') AS utm_campaign,
+       uniqIf(person_id, event = '$pageview') AS bio_visits,
+       uniqIf(person_id, event IN ('w2a_store_click', 'app_download_clicked_from_web')) AS store_clicks,
+       -- an install counts only when the app matched it to the link
+       uniqIf(person_id, event = 'app_first_open_attributed'
+              AND (coalesce(toString(properties.w2a_id), '') != ''
+                   OR coalesce(toString(properties.install_referrer), '') != '')) AS installs
+FROM events
+WHERE timestamp >= now() - INTERVAL 120 DAY
+  AND event IN ('$pageview', 'w2a_store_click', 'app_download_clicked_from_web',
+                'app_first_open_attributed')
+  AND properties.utm_source = 'instagram'
+  AND properties.utm_content = 'link_in_bio'
+  AND properties.utm_campaign IS NOT NULL
+GROUP BY date, utm_campaign
+ORDER BY date, utm_campaign
+LIMIT 50000
+```
+
+Each number is unique people per day, so a person who visits on two days counts on both. Edit the event lists if your apps name these events differently.
+
+**What counts as an install.** `app_first_open_attributed` fires on the app's first open and carries the link's UTM tags. It counts only when one of two attribution keys is present, which are the source of truth:
+
+- `w2a_id` on iOS: a web-to-app ID the bio-link page hands to the app.
+- `install_referrer` on Android: the Google Play install referrer.
+
+A first open with neither key is not counted. Every app's endpoint uses this same install rule. Only the store-click event name differs per app (for example `download_app_clicked` or `download_button_clicked`), so an app that does not send `app_first_open_attributed` yet shows 0 downloads until it does.
+
+`posthog.import_posthog()`, run at the end of every full `sync`:
+
+1. For each project in `POSTHOG_PROJECTS`, `POST {POSTHOG_HOST}/api/projects/{id}/endpoints/{POSTHOG_ENDPOINT}/run` (with `?version=N` when pinned) and header `Authorization: Bearer <personal API key>`. The key needs only the `endpoint:read` scope. Only these aggregate rows leave PostHog; no events or person data do.
+2. All projects' rows go to `attribution.ingest()`, which reads `date`, `utm_campaign`, `bio_visits` (stored as `clicks`), `store_clicks` and `installs`.
+3. **Matching to a channel:** the UTM value is lower-cased and stripped of `@`, spaces and a trailing `/`, then compared with every account's **UTM key** (defaulting to its username).
+   - Match: added to `installs_daily` for that account and date. Several rows for the same channel and day (for example from two projects) are **summed**.
    - No match: totalled into `installs_unmapped`, which Settings lists for you to assign.
-4. Each import **overwrites** a channel-day with the latest figure, so re-importing is always safe.
+4. Each import **overwrites** a channel-day with the latest figure, so re-importing is always safe. A project that fails is logged and the others still import.
 
 The join with Instagram data happens only at **channel × day** level. No person-level data from either side is ever combined.
 
-A CSV with the same columns works the same way: `python3 -m fanout import-installs file.csv`.
+A CSV with the same columns (`date, utm_campaign, installs`, optionally `bio_visits, store_clicks, revenue`) works the same way: `python3 -m fanout import-installs file.csv`.
 
 ---
 
@@ -193,6 +227,14 @@ A CSV with the same columns works the same way: `python3 -m fanout import-instal
 ## 8. Every number on the dashboard
 
 The date range buttons (7/14/30/60/90 days) end **yesterday** (Pacific time), because today isn't complete yet. "vs prior" compares with the same number of days immediately before.
+
+### Downloads, average views per post and high performers
+- **Downloads** are attributed app installs from PostHog (`installs_daily.installs`): people who opened the app for the first time with a bio-link UTM attribution. Internally the column is still called `installs`.
+- **Average views per post** is the mean lifetime views, as of the latest snapshot, of the reels posted in the selected period. Recent reels are still growing, so the latest days pull it down a little.
+- A **high performer** is a reel posted in the period whose lifetime views are at least **2×** its channel's median, and at least 1,000. The median uses that channel's reels from the last 90 days that are at least 3 days old, and needs 5 of them. The thresholds are `HIGH_FACTOR`, `HIGH_MIN`, `BASELINE_DAYS`, `SETTLED_AGE` and `MIN_BASELINE_REELS` in `analytics.py`.
+
+### The daily email
+`python3 -m fanout digest` (run after the sync by `deploy/com.fanout.sync.plist`) emails the latest day Meta has finished counting (today minus 3 days, Pacific), compared with the 7 days before it: totals, a row per channel (views, downloads, bio visits, reels, average views per post over 7 days) and the high performers of the last 7 days. It sends once per report day (`--force` to resend) over SMTP (`FANOUT_SMTP_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `FANOUT_MAIL_FROM`, `FANOUT_DIGEST_TO`). If no channel has synced for 30 hours, the email says so at the top. `--preview file.html` writes it without sending.
 
 ### Filters: App, Channel and date range
 The filter bar under each page title holds three controls: **App**, **Channel** and the date range (7–90 days). The left sidebar holds navigation (Overview, Reels, Settings) and the light/dark switch. On narrow screens the sidebar becomes a strip across the top.
@@ -214,7 +256,7 @@ The app choice is remembered in the browser. Clicking an app's name anywhere (Ap
 |---|---|
 | **Views** (hero tile) | Sum of Meta's daily account `views` for all channels in the range. This counts every surface: reels, posts and stories. |
 | **Reel views** | Sum of daily `views` with the `REEL` breakdown. |
-| **Installs** | Sum of `installs_daily` from Metabase. |
+| **Installs** | Sum of `installs_daily` from PostHog (attributed app installs). |
 | **Installs / 1K views** | installs ÷ views × 1,000. Your content-to-install conversion. |
 | **CPM / CPI** | See section 7. A down arrow is shown as good for these. |
 | **Reels posted** | Count of reels whose posted date falls in the range. |
@@ -226,7 +268,7 @@ The app choice is remembered in the browser. Clicking an app's name anywhere (Ap
 | **Leaderboard** | Per channel: followers, views, Δ views vs prior, a daily sparkline, reels posted, reel views per reel, installs, installs per 1K views, CPM, CPI, net followers, and the top reel posted in the range (highest latest lifetime views). Click any column to sort and any row to open the channel. |
 
 ### Channel page
-KPI tiles for that channel, the same daily charts, **bio link clicks** (your own UTM clicks from Metabase when `METABASE_CLICKS_COL` is set; otherwise Meta's `website_clicks`, labelled "Bio link taps (Meta)". Meta's count is often near zero even when the profile has a bio link, and its `profile_links_taps` only counts the call, email, address and text buttons, so Fanout no longer adds it in), a **Top reels** strip for that channel (same ranking as on the Overview), and the reel table:
+KPI tiles for that channel, the same daily charts, **bio link visits** (people who opened the bio link, from PostHog, with store-button taps as a second line; otherwise Meta's `website_clicks`, labelled "Bio link taps (Meta)". Meta's count is often near zero even when the profile has a bio link, and its `profile_links_taps` only counts the call, email, address and text buttons, so Fanout no longer adds it in), a **Top reels** strip for that channel (same ranking as on the Overview), and the reel table:
 - **Views (lifetime)**: the latest snapshot's total.
 - **Views this period**: the sum of that reel's daily gains inside the selected range (section 5).
 - **Day-1 views**: gain on its posting day. This is the quickest read on whether a hook worked.
@@ -243,6 +285,15 @@ Connection instructions, accounts (UTM key, token days left, last sync, errors, 
 ---
 
 ## 9. The database
+
+Fanout stores everything in one of two places:
+
+- **SQLite** (default): the file `data/fanout.db`, readable only by its owner.
+- **Postgres** (for example Supabase), when `DATABASE_URL` is set. Tables live in their own schema, `fanout` by default (`FANOUT_DB_SCHEMA`), so they stay out of Supabase's API-exposed `public` schema. Install the driver with `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` and run Fanout with `.venv/bin/python`. Copy an existing SQLite file across once with `.venv/bin/python -m fanout migrate-to-postgres`; it only reads the SQLite file and checks every table's row count afterwards.
+
+The same SQL runs on both: `db.connect()` returns a small wrapper for Postgres that turns `?` into `%s` and gives rows that behave like `sqlite3.Row`. Write new queries with `?` placeholders, `ON CONFLICT … DO UPDATE` upserts and `RETURNING id`, which both databases accept.
+
+**Meta access tokens never go to Postgres.** With `DATABASE_URL` set they live in `data/tokens.db` on the machine that syncs (`tokens.py`), and `accounts.has_token` records that a channel is connected. A hosted dashboard reading the same Postgres can show everything but cannot call Meta.
 
 `data/fanout.db`, created on first run with owner-only permissions (it holds tokens).
 
@@ -267,7 +318,12 @@ You can query it directly: `sqlite3 data/fanout.db "SELECT date, views FROM acco
 
 ## 10. The web server and its API
 
-`python3 -m fanout serve` listens on `127.0.0.1:8787` by default (set `FANOUT_HOST` / `FANOUT_PORT`). If `FANOUT_DASHBOARD_PASSWORD` is set, every request except `/privacy` and `/data-deletion` needs HTTP basic auth (any username, that password).
+`python3 -m fanout serve` listens on `127.0.0.1:8787` by default (set `FANOUT_HOST` / `FANOUT_PORT`). If `FANOUT_DASHBOARD_PASSWORD` is set, Fanout shows a **sign-in page** (`/login`) and everything except `/login`, `/privacy` and `/data-deletion` needs a session:
+- Signing in sets an `HttpOnly`, `SameSite=Lax` cookie (`Secure` over https) holding a random token. The `sessions` table stores only its SHA-256, so a copy of the database can't be used to sign in.
+- Sessions last 30 days. **Sign out** in the sidebar ends one; changing the password ends all of them.
+- Wrong passwords are rate-limited: 8 per client per 15 minutes, 40 overall.
+- Every POST must come from Fanout's own pages (an `Origin` check), so other sites can't trigger syncs or deletions in a signed-in browser.
+- Unknown pages redirect to the sign-in page and back afterwards; API calls get a JSON 401, and the dashboard returns to the sign-in page by itself.
 
 | Method & path | Returns / does |
 |---|---|
@@ -281,7 +337,7 @@ You can query it directly: `sqlite3 data/fanout.db "SELECT date, views FROM acco
 | `GET /api/reels?days=30&app=all` | All reels posted in the range, optionally for one app |
 | `GET /api/settings` | Accounts (no tokens), unmapped UTMs, run log, config flags |
 | `POST /api/sync` `{full}` | Starts a background sync (one job at a time) |
-| `POST /api/import/metabase` | Starts a background import |
+| `POST /api/import/posthog` | Starts a background PostHog import |
 | `GET /api/job` | Live log of the running job |
 | `POST /api/accounts/{id}/sync` | Sync one channel now. 409 if it already synced today, it's paused, or another job is running |
 | `POST /api/accounts/{id}/update` `{utm_key, active, app_id}` | Edit mapping, pause, or move the channel to an app (`app_id: null` = no app) |
@@ -322,7 +378,7 @@ The look comes from the Fanout logo design:
 - **Per-reel daily history starts at your first sync.** Meta has no daily per-reel data to backfill.
 - **Account history before the first sync is limited to about 88 days** (Meta's retention). Follower counts go back only 30 days.
 - **Numbers for the last ~2 days can still change.** Fanout re-reads them, so yesterday's figure may grow slightly overnight.
-- **Days are Pacific time** to match Meta. If Metabase counts installs in another timezone, daily comparisons can be shifted by a few hours.
+- **Days are Pacific time** to match Meta. The PostHog endpoint groups by Pacific day too (`toTimeZone(timestamp, 'America/Los_Angeles')`). Change both if you change `FANOUT_REPORT_TZ`.
 - **Under-100-follower accounts** don't get some metrics.
 - **CPM is your own spend-based figure,** not a Meta ad metric.
 
@@ -338,8 +394,9 @@ The look comes from the Fanout logo design:
 | Redirect URI error on the Instagram page | `IG_REDIRECT_URI` doesn't exactly match the app's setting | Make them identical, https and no trailing slash |
 | Account shows views but no reel views | Meta rejected the `media_product_type` breakdown for that account | Fanout leaves reel views blank and carries on. Per-reel numbers from snapshots still work |
 | Follower count blank | Account under 100 followers, or older than 30 days | Expected |
-| Installs all in *UTM values with no channel* | UTM keys don't match Metabase's values | Set each channel's UTM key in Settings, then re-import |
-| Metabase `HTTP 401/403` | API key wrong, or its group can't see the question | Check the key and collection permissions |
+| Installs all in *UTM values with no channel* | UTM keys don't match the `utm_campaign` values in PostHog | Set each channel's UTM key in Settings, then re-import |
+| PostHog `HTTP 401/403` | API key wrong, or missing the `endpoint:read` scope or the project | Check the key's scopes and projects |
+| PostHog `HTTP 404` | Endpoint name or project ID wrong, or the endpoint is inactive | Check `POSTHOG_PROJECTS` and `POSTHOG_ENDPOINT` |
 | A reel has no daily curve | Fewer than 2 snapshots yet | Wait for the next daily sync |
 | Sync slow on first run | Backfilling 88 days × 30 accounts | Normal, one time only |
 | Rate-limit retries in the log | Very small accounts get a small budget | Fanout backs off and retries. Lower parallelism by calling `sync.run(workers=2)` if it persists |

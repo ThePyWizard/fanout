@@ -18,6 +18,7 @@ def add(account_id: str, amount: float, start: str, end: str | None = None, note
         conn.execute("INSERT INTO costs(account_id, date, amount, note) VALUES (?,?,?,?)",
                      (account_id, (s + dt.timedelta(days=i)).isoformat(), amount / n, note))
     conn.commit()
+    conn.close()
     return n
 
 
@@ -25,6 +26,7 @@ def import_csv(path: str) -> int:
     """CSV columns: username (or account_id), amount, start, end (optional), note (optional)."""
     conn = db.connect()
     by_name = {r["username"].lower(): r["id"] for r in conn.execute("SELECT id, username FROM accounts")}
+    conn.close()
     count = 0
     with open(path, newline="") as f:
         for row in csv.DictReader(f):

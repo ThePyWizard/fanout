@@ -1,0 +1,3 @@
+# Fanout runs on the Python standard library alone with SQLite (the default).
+# With Postgres (DATABASE_URL, e.g. Supabase) it needs the driver:
+psycopg[binary]>=3.2
