@@ -38,6 +38,10 @@ TOKENS_PATH = Path(get("FANOUT_TOKENS_PATH", str(ROOT / "data" / "tokens.db")))
 HOST = get("FANOUT_HOST", "127.0.0.1")
 PORT = int(get("FANOUT_PORT", "8787"))
 PUBLIC_URL = get("FANOUT_PUBLIC_URL", f"http://localhost:{PORT}").rstrip("/")
+# Hosted, read-only dashboard (e.g. on Vercel): shows the data in DATABASE_URL, never holds Meta tokens or
+# calls Meta, and never changes the schema. Syncs run on the machine with the tokens; this side can only
+# ask for one ("Request sync"). On by default on Vercel.
+HOSTED = get("FANOUT_HOSTED") == "1" or os.environ.get("VERCEL") == "1"
 DASHBOARD_PASSWORD = get("FANOUT_DASHBOARD_PASSWORD")  # sign-in page + session cookie when set (see auth.py)
 
 # Meta / Instagram

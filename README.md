@@ -82,3 +82,7 @@ Fanout only reads insights through Meta's official API. It never scrapes, never 
 [Apache License 2.0](LICENSE).
 
 Fanout is an independent project. It is not affiliated with, endorsed by, or sponsored by Meta Platforms, Inc. or Instagram. Instagram is a trademark of Meta Platforms, Inc.
+
+## Hosting the dashboard
+
+To share a view-only dashboard without exposing your Meta tokens, run Fanout on Postgres and host the read-only side on Vercel: see [docs/DEPLOY-VERCEL.md](docs/DEPLOY-VERCEL.md).

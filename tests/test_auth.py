@@ -10,7 +10,7 @@ from http.server import ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _env  # noqa: E402,F401  (test settings, before fanout is imported)
 
-from fanout import auth, config, server  # noqa: E402
+from fanout import auth, config, db, server  # noqa: E402
 
 PW = "correct horse battery"
 
@@ -30,7 +30,10 @@ class AuthFlowTest(unittest.TestCase):
         config.DASHBOARD_PASSWORD = cls._pw
 
     def setUp(self):
-        auth._fails.clear()
+        conn = db.connect()
+        conn.execute("DELETE FROM login_attempts")
+        conn.commit()
+        conn.close()
 
     def req(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

@@ -1,0 +1,10 @@
+# Only the app goes to Vercel: no tests, docs, scripts or local data.
+data/
+.venv/
+tests/
+docs/
+deploy/
+*.md
+.env
+.env.*
+!.env.example

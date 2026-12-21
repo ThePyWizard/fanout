@@ -11,6 +11,7 @@
   python3 -m fanout digest [--force] [--preview FILE.html]
                                           email yesterday's report (once per day), or preview it
   python3 -m fanout import-costs FILE.csv
+  python3 -m fanout sync-requests          run a sync if the hosted dashboard asked for one
   python3 -m fanout migrate-to-postgres [--include-demo] [--replace]
                                           one-time copy of the SQLite file into DATABASE_URL
   python3 -m fanout forget @username      delete all stored data for one account
@@ -74,6 +75,11 @@ def main(argv: list[str]) -> int:
     elif cmd == "import-costs":
         from . import costs
         print(f"{costs.import_csv(args[0])} cost rows imported")
+    elif cmd == "sync-requests":
+        from . import sync
+        out = sync.run_requests()
+        if out is None:
+            print("no sync requested")
     elif cmd == "migrate-to-postgres":
         from . import migrate
         migrate.run(include_demo="--include-demo" in args, replace="--replace" in args)

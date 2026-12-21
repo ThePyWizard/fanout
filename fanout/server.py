@@ -57,7 +57,10 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _client(self) -> str:
-        # Fanout listens on 127.0.0.1 behind the tunnel, so the tunnel's header names the real client.
+        if config.HOSTED:  # behind the host's proxy: it sets the real client address
+            fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            return self.headers.get("X-Real-IP") or fwd or self.client_address[0]
+        # On the Mac, Fanout listens on 127.0.0.1 behind the tunnel, so the tunnel's header names the client.
         return self.headers.get("CF-Connecting-IP") or self.client_address[0]
 
     def _https(self) -> bool:
@@ -124,15 +127,15 @@ class Handler(BaseHTTPRequestHandler):
         if not auth.enabled():
             return self._redirect(nxt, 303)
         client = self._client()
-        wait = auth.locked_out(client)
-        if wait:
-            return self._login_page(f"Too many wrong passwords. Try again in {max(1, wait // 60)} min.", nxt, 429)
-        if not auth.check_password(form.get("password", "")):
-            auth.record_failure(client)
-            return self._login_page("That password isn't right. Check it and try again.", nxt, 401)
-        auth.clear_failures(client)
         conn = db.connect()
         try:
+            wait = auth.locked_out(conn, client)
+            if wait:
+                return self._login_page(f"Too many wrong passwords. Try again in {max(1, wait // 60)} min.", nxt, 429)
+            if not auth.check_password(form.get("password", "")):
+                auth.record_failure(conn, client)
+                return self._login_page("That password isn't right. Check it and try again.", nxt, 401)
+            auth.clear_failures(conn, client)
             token = auth.create(conn, self.headers.get("User-Agent", ""))
         finally:
             conn.close()
@@ -199,9 +202,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._redirect(self._safe_next(q.get("next", "/")), 303)
                 return self._login_page(nxt=q.get("next", "/"))
             if path == "/api/session":
-                return self._json({"auth": auth.enabled()})
+                return self._json({"auth": auth.enabled(), "hosted": config.HOSTED})
             if path.startswith("/api/"):
                 return self._api_get(path, q)
+            if path in ("/connect/instagram", "/auth/instagram/callback") and config.HOSTED:
+                return self._redirect("/#/settings?err=" + urllib.parse.quote(
+                    "Connect accounts from the Fanout on the Mac that holds the access tokens, not the hosted dashboard."))
             if path == "/connect/instagram":
                 if not (config.IG_APP_ID and config.IG_APP_SECRET):
                     return self._redirect("/#/settings?err=" + urllib.parse.quote("Set IG_APP_ID and IG_APP_SECRET in .env first"))
@@ -280,10 +286,13 @@ class Handler(BaseHTTPRequestHandler):
                            "posthog": posthog.enabled(),
                            "graph_version": config.GRAPH_VERSION, "redirect_uri": config.IG_REDIRECT_URI,
                            "login_mode": config.LOGIN_MODE,
-                           "report_tz": config.REPORT_TZ},
+                           "report_tz": config.REPORT_TZ, "hosted": config.HOSTED},
+                "sync_request": sync.last_request(conn),
                 "job": {k: _job[k] for k in ("running", "kind", "started", "result")} | {"log": _job["log"][-40:]},
                 "next_sync_at": sync.next_sync_at(),
             })
+        if path == "/api/sync-request":
+            return self._json({"request": sync.last_request(conn)})
         if path == "/api/job":
             return self._json({k: _job[k] for k in ("running", "kind", "started", "result")} | {"log": _job["log"][-40:]})
         return self._json({"error": "unknown endpoint"}, 404)
@@ -295,7 +304,19 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    # The only change the hosted dashboard may make: ask the machine with the tokens to sync.
+    HOSTED_POSTS = {"/api/sync-request"}
+
     def _api_post_with(self, conn, path, body):
+        if config.HOSTED and path not in self.HOSTED_POSTS:
+            return self._json({"error": "This dashboard is view-only. Make changes in Fanout on the Mac that runs the syncs."}, 403)
+        if path == "/api/sync-request":
+            pending = sync.pending_request(conn)
+            if pending:
+                return self._json({"ok": True, "request": pending, "note": "A sync is already requested."})
+            conn.execute("INSERT INTO sync_requests(requested_at) VALUES (?)", (db.now_text(),))
+            conn.commit()
+            return self._json({"ok": True, "request": sync.pending_request(conn)})
         if path == "/api/sync":
             ok = _start_job("sync", lambda log: sync.run(full=bool(body.get("full")), log=log))
             return self._json({"started": ok})

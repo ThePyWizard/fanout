@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS: every 15 minutes, runs a sync if someone pressed "Request sync" on the hosted dashboard.
+     Does nothing (one small database query) when nobody asked. Needs DATABASE_URL in .env.
+     Edit the paths, then:  cp deploy/com.fanout.requests.plist ~/Library/LaunchAgents/ &&
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.fanout.requests.plist
+     On a Linux server use cron instead:
+     */15 * * * * cd /srv/fanout && .venv/bin/python -m fanout sync-requests -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.fanout.requests</string>
+  <key>WorkingDirectory</key><string>/path/to/fanout</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/path/to/fanout/.venv/bin/python</string><string>-m</string><string>fanout</string><string>sync-requests</string>
+  </array>
+  <key>StartInterval</key><integer>900</integer>
+  <key>StandardOutPath</key><string>/path/to/fanout/data/requests.log</string>
+  <key>StandardErrorPath</key><string>/path/to/fanout/data/requests.log</string>
+</dict>
+</plist>

@@ -53,7 +53,7 @@
   // Per-channel manual sync: once per report day, enforced by the server too.
   const localTime = iso => new Date(iso).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" });
   function syncButton(acc, nextAt) {
-    if (acc.is_demo || acc.connected === false) return "";
+    if (state.hosted || acc.is_demo || acc.connected === false) return "";
     if (!acc.active) return `<button type="button" class="btn sync-btn" disabled title="Paused channels don't sync">Sync now</button>`;
     if (acc.synced_today) {
       const when = localTime(acc.next_sync_at || nextAt);
@@ -750,10 +750,65 @@
   }
 
   // ------------------------------------------------------------------ settings
+  // The hosted dashboard is view-only: it shows status and can only ask the Mac to sync.
+  function requestStatus(r) {
+    if (!r) return "No sync requested yet.";
+    const at = x => new Date(x.replace(" ", "T") + "Z").toLocaleString();
+    if (!r.finished_at && r.started_at) return `Sync running on the Mac since ${esc(at(r.started_at))}…`;
+    if (!r.finished_at) return `Sync requested ${esc(at(r.requested_at))}. The Mac picks it up within about 15 minutes, while it's on.`;
+    return `Last requested sync finished ${esc(at(r.finished_at))}: ${esc(r.result || "")}.`;
+  }
+  function renderHostedSettings(d, params) {
+    const real = d.accounts.filter(a => !a.is_demo);
+    const appOf = id => (d.apps.find(p => String(p.id) === String(id)) || {}).name || "No app";
+    const flash = params.get("ok") ? `<div class="flash ok">✓ ${esc(params.get("ok"))}</div>` : params.get("err") ? `<div class="flash bad">⚠ ${esc(params.get("err"))}</div>` : "";
+    const pending = d.sync_request && !d.sync_request.finished_at;
+    $app.innerHTML = `${flash}
+      <div class="stack" style="margin-top:14px">
+      <div class="card">
+        <div class="card-head"><h2>Refresh the data</h2><span class="sub">This dashboard is view-only. Syncs run on the Mac that holds the Instagram access, every morning and when asked.</span></div>
+        <div class="controls"><button type="button" class="btn primary" id="reqSync" ${pending ? "disabled" : ""}>${pending ? "Sync requested" : "Request sync"}</button></div>
+        <p class="sub" id="reqStatus" style="margin-top:8px">${requestStatus(d.sync_request)}</p>
+        <p class="sub">Each channel syncs once a day (Meta's day, ${esc(d.config.report_tz)}); a request also refreshes downloads from PostHog. Connecting accounts, apps and spend are managed on the Mac.</p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Channels (${real.length})</h2></div>
+        ${real.length ? `<div class="table-wrap"><table class="data"><thead><tr><th class="left">Account</th><th class="left">App</th><th class="left">UTM key</th><th>Last sync</th><th class="left">Status</th></tr></thead><tbody>
+        ${real.map(a => `<tr><td class="left">@${esc(a.username)}</td><td class="left">${esc(appOf(a.app_id))}</td><td class="left"><code>${esc(a.utm_key || a.username)}</code></td>
+          <td>${a.last_synced_at ? new Date(a.last_synced_at).toLocaleString() : "never"}</td>
+          <td class="left">${a.last_error ? `<span class="err">⚠ ${esc(a.last_error.slice(0, 90))}</span>` : a.active ? "✓ active" : "paused"}</td></tr>`).join("")}
+        </tbody></table></div>` : `<p class="sub">No channels yet.</p>`}
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Recent runs</h2></div>
+        <table class="data"><thead><tr><th class="left">Started</th><th class="left">Kind</th><th class="left">Status</th><th class="left">Detail</th><th>API calls</th></tr></thead><tbody>
+        ${d.log.map(l => `<tr><td class="left">${new Date(l.started_at).toLocaleString()}</td><td class="left">${esc(l.kind)}</td><td class="left">${esc(l.status || "")}</td><td class="left">${esc(l.detail || "")}</td><td>${l.api_calls ?? ""}</td></tr>`).join("")}
+        </tbody></table>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Compliance pages</h2></div>
+        <div>Privacy policy: <a href="/privacy" target="_blank">/privacy</a> · Data deletion instructions: <a href="/data-deletion" target="_blank">/data-deletion</a></div>
+      </div>
+      </div>`;
+    document.getElementById("reqSync").onclick = async () => {
+      const b = document.getElementById("reqSync");
+      b.disabled = true;
+      try {
+        const r = await post("/api/sync-request");
+        b.textContent = "Sync requested";
+        document.getElementById("reqStatus").innerHTML = requestStatus(r.request);
+      } catch (e) {
+        b.disabled = false;
+        alertBox(`Couldn't request a sync: ${e.message}`);
+      }
+    };
+  }
+
   async function renderSettings(params) {
     const d = await api(`/api/settings`);
     setBanner(false);
     setPage("Settings", "");
+    if (d.config.hosted) return renderHostedSettings(d, params);
     const real = d.accounts.filter(a => !a.is_demo);
     const demo = d.accounts.filter(a => a.is_demo);
     const now = Date.now() / 1000;
@@ -991,6 +1046,7 @@
   setSide(localStorage.getItem("fanout.side") === "collapsed", false);
   sideBtn.onclick = () => setSide(!shell.classList.contains("collapsed"), true);
   api("/api/session").then(s => {
+    if (s.hosted && !state.hosted) { state.hosted = true; document.body.classList.add("hosted"); route(); }
     if (!s.auth) return;
     document.getElementById("signOut").hidden = false;
     document.querySelector(".side-foot").classList.add("has-auth");

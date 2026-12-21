@@ -321,3 +321,53 @@ def run(full: bool = False, only: str | None = None, workers: int = 4, log=print
             log(f"PostHog import failed: {e}")
             out["posthog"] = {"error": str(e)}
     return out
+
+
+# ---- sync requests from the hosted dashboard ---------------------------
+def _request_row(r) -> dict | None:
+    return {k: r[k] for k in ("id", "requested_at", "started_at", "finished_at", "result")} if r else None
+
+
+def pending_request(conn) -> dict | None:
+    """The oldest request nobody has finished yet."""
+    return _request_row(conn.execute(
+        "SELECT * FROM sync_requests WHERE finished_at IS NULL ORDER BY id LIMIT 1").fetchone())
+
+
+def last_request(conn) -> dict | None:
+    return _request_row(conn.execute("SELECT * FROM sync_requests ORDER BY id DESC LIMIT 1").fetchone())
+
+
+def run_requests(log=print) -> dict | None:
+    """On the machine with the tokens: if the hosted dashboard asked for a sync, run one.
+
+    Channels still sync once a day (a request can't make Meta's numbers newer than that); the request
+    refreshes channels not yet synced today and re-imports PostHog. Every waiting request is answered.
+    """
+    conn = db.connect()
+    try:
+        if not pending_request(conn):
+            return None
+        started = db.now_text()
+        conn.execute("UPDATE sync_requests SET started_at = ? WHERE finished_at IS NULL AND started_at IS NULL",
+                     (started,))
+        conn.commit()
+    finally:
+        conn.close()
+    log("Sync requested from the hosted dashboard")
+    try:
+        out = run(log=log)
+        result = (f"{out.get('accounts', 0)} synced, {out.get('skipped', 0)} already up to date, "
+                  f"{out.get('errors', 0)} errors")
+        if isinstance(out.get("posthog"), dict) and "rows" in out["posthog"]:
+            result += "; PostHog refreshed"
+    except Exception as e:  # noqa: BLE001 - reported back to the dashboard
+        out, result = {"error": str(e)}, f"failed: {e}"[:300]
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE sync_requests SET finished_at = ?, result = ? WHERE finished_at IS NULL AND started_at IS NOT NULL",
+                     (db.now_text(), result))
+        conn.commit()
+    finally:
+        conn.close()
+    return out
